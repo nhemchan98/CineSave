@@ -65,6 +65,23 @@ fn resolve_scraper_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Err("Could not locate scraper/index.mjs".into())
 }
 
+fn resolve_bin(app: &AppHandle, name: &str) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let res_dir = app.path().resource_dir().unwrap_or_else(|_| cwd.clone());
+    let candidates = [
+        res_dir.join("bin").join(name),
+        res_dir.join(name),
+        cwd.join("bin").join(name),
+        cwd.join("src-tauri").join("bin").join(name),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return c.to_string_lossy().to_string();
+        }
+    }
+    name.trim_end_matches(".exe").to_string()
+}
+
 fn get_settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -121,8 +138,9 @@ fn get_proxy_port(state: tauri::State<ProxyPortState>) -> u16 {
 #[tauri::command]
 async fn browse_catalog(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
     let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
     tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("node");
+        let mut cmd = Command::new(&node_bin);
         cmd.arg("index.mjs")
             .arg("browse")
             .arg(&url)
@@ -144,8 +162,9 @@ async fn browse_catalog(app: AppHandle, url: String) -> Result<serde_json::Value
 #[tauri::command]
 async fn list_episodes(app: AppHandle, tv_url: String, season: u32) -> Result<serde_json::Value, String> {
     let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
     tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("node");
+        let mut cmd = Command::new(&node_bin);
         cmd.arg("index.mjs")
             .arg("episodes")
             .arg(&tv_url)
@@ -168,8 +187,9 @@ async fn list_episodes(app: AppHandle, tv_url: String, season: u32) -> Result<se
 #[tauri::command]
 async fn extract_stream(app: AppHandle, movie_url: String) -> Result<serde_json::Value, String> {
     let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
     tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("node");
+        let mut cmd = Command::new(&node_bin);
         cmd.arg("index.mjs")
             .arg("extract")
             .arg(&movie_url)
@@ -230,6 +250,8 @@ async fn download_video(
     }
 
     let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
+    let ffmpeg_bin = resolve_bin(&app, "ffmpeg.exe");
     let app_handle = app.clone();
     let part_str = part_path.to_string_lossy().to_string();
     let out_str = mp4_path.to_string_lossy().to_string();
@@ -237,13 +259,14 @@ async fn download_video(
     let id_clone = id.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new("node");
+        let mut cmd = Command::new(&node_bin);
         cmd.arg("index.mjs")
             .arg("download")
             .arg(&stream_url)
             .arg(&referer)
             .arg(&user_agent)
             .arg(&part_str)
+            .env("FFMPEG_BIN", &ffmpeg_bin)
             .current_dir(&scraper_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -592,7 +615,8 @@ pub fn run() {
         .manage(ActiveDownloads(Mutex::new(HashMap::new())))
         .setup(move |app| {
             if let Ok(scraper_dir) = resolve_scraper_dir(app.handle()) {
-                let mut cmd = Command::new("node");
+                let node_bin = resolve_bin(app.handle(), "node.exe");
+                let mut cmd = Command::new(&node_bin);
                 cmd.arg("index.mjs")
                     .arg("proxy")
                     .arg(proxy_port.to_string())

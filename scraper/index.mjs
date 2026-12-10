@@ -624,11 +624,12 @@ async function cmdDownload(streamUrl, referer, ua, outPartPath) {
     headers.Origin = new URL(headers.Referer).origin;
   } catch {}
 
+  const ffmpegBin = process.env.FFMPEG_BIN || 'ffmpeg';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docfilm-'));
   const fallbackToFfmpeg = () => {
     const hdrs = `Referer: ${headers.Referer}\r\nUser-Agent: ${headers['User-Agent']}\r\n`;
     const ff = spawnSync(
-      'ffmpeg',
+      ffmpegBin,
       [
         '-y',
         '-allowed_extensions',
@@ -780,7 +781,7 @@ async function cmdDownload(streamUrl, referer, ua, outPartPath) {
     if (audioFile) ffArgs.push('-i', audioFile);
     ffArgs.push('-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', outPartPath);
 
-    const ff = spawnSync('ffmpeg', ffArgs, { encoding: 'utf8' });
+    const ff = spawnSync(ffmpegBin, ffArgs, { encoding: 'utf8' });
     if (ff.status !== 0) {
       throw new Error(`ffmpeg mux failed: ${(ff.stderr || '').slice(-300)}`);
     }
