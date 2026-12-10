@@ -159,58 +159,75 @@ async function cmdExtract(movieUrl) {
   const cleanUrl = parsed.toString();
 
   const browser = await launchBrowser();
+  let closing = false;
+  let upstream500 = false;
+  let context = null;
+  let page = null;
   try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
+    context = await browser.newContext();
+    page = await context.newPage();
 
     const capturedStreams = [];
     const capturedSubtitles = [];
 
     const inspectRequest = (req) => {
+      if (closing) return;
       const u = req.url();
       const headers = req.headers();
-      if ((u.includes('.vtt') || u.includes('.srt')) && !u.includes('thumbs.vtt')) {
+      if ((u.includes('.vtt') || u.includes('.srt')) && !u.includes('thumbs.vtt') && !u.includes('.m3u8')) {
         if (!capturedSubtitles.some((s) => s.url === u)) {
           capturedSubtitles.push({
             url: u,
             referer: headers['referer'] || 'https://www.movy.sx/',
           });
         }
-      } else if (u.includes('.m3u8') && !/sub(title)?s?|caption|vtt|thumb/i.test(u)) {
-        capturedStreams.push({
-          url: u,
-          type: 'hls',
-          referer: headers['referer'] || headers['origin'] || 'https://www.movy.sx/',
-          userAgent: headers['user-agent'] || DEFAULT_UA,
-        });
       } else if (u.includes('.mp4') && !u.includes('intro.mp4') && !u.includes('youtube')) {
-        capturedStreams.push({
-          url: u,
-          type: 'mp4',
-          referer: headers['referer'] || headers['origin'] || 'https://www.movy.sx/',
-          userAgent: headers['user-agent'] || DEFAULT_UA,
-        });
+        if (!capturedStreams.some((s) => s.url === u)) {
+          capturedStreams.push({
+            url: u,
+            type: 'mp4',
+            referer: headers['referer'] || headers['origin'] || 'https://www.movy.sx/',
+            userAgent: headers['user-agent'] || DEFAULT_UA,
+          });
+        }
       }
     };
 
     context.on('request', inspectRequest);
     context.on('response', async (res) => {
+      if (closing) return;
       try {
         const u = res.url();
+        if (u.includes('/sources') && res.status() >= 500) {
+          upstream500 = true;
+        }
         const ct = (res.headers()['content-type'] || '').toLowerCase();
-        if (ct.includes('text/vtt') || ct.includes('subrip')) return;
         const reqHeaders = res.request().headers();
-        if (
-          (ct.includes('mpegurl') || ct.includes('x-mpegurl')) &&
-          !/sub(title)?s?|caption|vtt|thumb/i.test(u) &&
-          !capturedStreams.some((s) => s.url === u)
-        ) {
-          capturedStreams.push({
-            url: u,
-            type: 'hls',
-            referer: reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/',
-            userAgent: reqHeaders['user-agent'] || DEFAULT_UA,
-          });
+        const ref = reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/';
+        if (ct.includes('text/vtt') || ct.includes('subrip')) {
+          if (!u.includes('thumbs.vtt') && !capturedSubtitles.some((s) => s.url === u)) {
+            capturedSubtitles.push({ url: u, referer: ref });
+          }
+          return;
+        }
+        if (ct.includes('mpegurl') || ct.includes('x-mpegurl') || u.includes('.m3u8')) {
+          const body = await res.text().catch(() => '');
+          if (closing) return;
+          if (body.trimStart().startsWith('WEBVTT')) {
+            if (!u.includes('thumbs.vtt') && !capturedSubtitles.some((s) => s.url === u)) {
+              capturedSubtitles.push({ url: u, referer: ref });
+            }
+            return;
+          }
+          if (body.includes('#EXTM3U') && !capturedStreams.some((s) => s.url === u)) {
+            capturedStreams.push({
+              url: u,
+              type: 'hls',
+              isMaster: body.includes('#EXT-X-STREAM-INF'),
+              referer: ref,
+              userAgent: reqHeaders['user-agent'] || DEFAULT_UA,
+            });
+          }
         } else if (
           ct.includes('video/mp4') &&
           !u.includes('intro.mp4') &&
@@ -220,7 +237,7 @@ async function cmdExtract(movieUrl) {
           capturedStreams.push({
             url: u,
             type: 'mp4',
-            referer: reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/',
+            referer: ref,
             userAgent: reqHeaders['user-agent'] || DEFAULT_UA,
           });
         }
@@ -348,7 +365,9 @@ async function cmdExtract(movieUrl) {
       console.log(
         JSON.stringify({
           ok: false,
-          error: 'No stream URL captured. Player may require interaction or returned no source.',
+          error: upstream500
+            ? 'No video source available on server for this title.'
+            : 'No stream URL captured. Player may require interaction or returned no source.',
           iframes,
           title: meta.title,
         })
@@ -358,6 +377,7 @@ async function cmdExtract(movieUrl) {
 
     // Prefer master m3u8 if present, otherwise first captured stream
     const master =
+      capturedStreams.find((s) => s.isMaster && s.type === 'hls') ||
       capturedStreams.find((s) => s.url.includes('master') && s.type === 'hls') ||
       capturedStreams.find((s) => s.type === 'hls') ||
       capturedStreams[0];
@@ -376,7 +396,13 @@ async function cmdExtract(movieUrl) {
       })
     );
   } finally {
-    await browser.close();
+    closing = true;
+    if (context) context.removeAllListeners();
+    await Promise.race([
+      browser.close().catch(() => {}),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+    process.exit(0);
   }
 }
 
@@ -731,14 +757,18 @@ async function cmdDownload(streamUrl, referer, ua, outPartPath) {
   };
 
   try {
-    if (!streamUrl.includes('.m3u8')) {
+    if (/\.(mp4|mkv|webm)(\?|$)/i.test(streamUrl)) {
       fallbackToFfmpeg();
       return;
     }
 
     const masterText = await fetchWithRetry(streamUrl, headers);
     if (!masterText.includes('#EXTM3U')) {
-      throw new Error('Captured URL is not a valid HLS playlist (got subtitle/text instead)');
+      if (masterText.trimStart().startsWith('WEBVTT')) {
+        throw new Error('Captured URL is not a valid HLS playlist (got subtitle/text instead)');
+      }
+      fallbackToFfmpeg();
+      return;
     }
 
     let videoPlaylistUrl = streamUrl;
