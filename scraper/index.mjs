@@ -51,7 +51,7 @@ async function cmdBrowse(targetUrl) {
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(3000);
 
     const movies = await page.evaluate(() => {
@@ -102,7 +102,7 @@ async function cmdEpisodes(tvUrl, seasonNum) {
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
-    await page.goto(tvUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await page.goto(tvUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(2000);
 
     if (seasonNum && Number(seasonNum) > 1) {
@@ -195,7 +195,7 @@ async function cmdExtract(movieUrl) {
 
     context.on('request', inspectRequest);
 
-    await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     const playBtn = page.getByRole('button', { name: /^play$/i }).first();
     await playBtn.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
     await page.waitForTimeout(1500);
@@ -271,9 +271,40 @@ async function cmdExtract(movieUrl) {
         await page.mouse.click(640, 360).catch(() => {});
       }
     }
-    // Give 1.5s more for master vs variant or subtitles
+    // Give brief window for master vs variant or subtitles
     if (capturedStreams.length > 0) {
-      await page.waitForTimeout(1500);
+      const hasMaster = capturedStreams.some((s) => s.url.includes('master') && s.type === 'hls');
+      await page.waitForTimeout(hasMaster ? 500 : 1200);
+    }
+
+    if (capturedStreams.length === 0) {
+      const mMatch = cleanUrl.match(/\/(movie|tv)\/(\d+)/i);
+      if (mMatch) {
+        const mediaType = mMatch[1].toLowerCase();
+        const tmdbId = mMatch[2];
+        const vidyUrl =
+          mediaType === 'tv'
+            ? `https://www.vidy.st/tv/${tmdbId}/${reqSeason || 1}/${reqEpisode || 1}?autoplay=true`
+            : `https://www.vidy.st/movie/${tmdbId}?autoplay=true`;
+        try {
+          await page.goto(vidyUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+          const vDeadline = Date.now() + 16000;
+          let vClicks = 0;
+          while (Date.now() < vDeadline && capturedStreams.length === 0) {
+            await page.waitForTimeout(500);
+            const elapsed = 16000 - (vDeadline - Date.now());
+            if ((vClicks === 0 && elapsed > 2500) || (vClicks === 1 && elapsed > 6500)) {
+              vClicks++;
+              await page.mouse.click(640, 360).catch(() => {});
+            }
+          }
+          if (capturedStreams.length > 0) {
+            await page.waitForTimeout(1200);
+          }
+        } catch {
+          // ignore fallback navigation errors
+        }
+      }
     }
 
     if (capturedStreams.length === 0) {

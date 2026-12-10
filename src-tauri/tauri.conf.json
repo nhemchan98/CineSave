@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Documentary Film",
-  "version": "0.1.1",
+  "productName": "CineSave",
+  "version": "0.1.2",
   "identifier": "com.chanit.documentary-film",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Documentary Film",
+        "title": "CineSave",
         "width": 1280,
         "height": 820,
         "minWidth": 960,

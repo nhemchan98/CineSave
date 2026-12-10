@@ -109,7 +109,11 @@ fn get_downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .download_dir()
         .or_else(|_| app.path().app_local_data_dir())
         .map_err(|e| e.to_string())?;
-    let dir = base.join("DocumentaryFilm");
+    let dir = base.join("CineSave");
+    let legacy_dir = base.join("DocumentaryFilm");
+    if !dir.exists() && legacy_dir.exists() {
+        let _ = fs::rename(&legacy_dir, &dir);
+    }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
