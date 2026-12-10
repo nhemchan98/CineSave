@@ -169,7 +169,14 @@ async function cmdExtract(movieUrl) {
     const inspectRequest = (req) => {
       const u = req.url();
       const headers = req.headers();
-      if (u.includes('.m3u8')) {
+      if ((u.includes('.vtt') || u.includes('.srt')) && !u.includes('thumbs.vtt')) {
+        if (!capturedSubtitles.some((s) => s.url === u)) {
+          capturedSubtitles.push({
+            url: u,
+            referer: headers['referer'] || 'https://www.movy.sx/',
+          });
+        }
+      } else if (u.includes('.m3u8') && !/sub(title)?s?|caption|vtt|thumb/i.test(u)) {
         capturedStreams.push({
           url: u,
           type: 'hls',
@@ -183,17 +190,44 @@ async function cmdExtract(movieUrl) {
           referer: headers['referer'] || headers['origin'] || 'https://www.movy.sx/',
           userAgent: headers['user-agent'] || DEFAULT_UA,
         });
-      } else if ((u.includes('.vtt') || u.includes('.srt')) && !u.includes('thumbs.vtt')) {
-        if (!capturedSubtitles.some((s) => s.url === u)) {
-          capturedSubtitles.push({
-            url: u,
-            referer: headers['referer'] || 'https://www.movy.sx/',
-          });
-        }
       }
     };
 
     context.on('request', inspectRequest);
+    context.on('response', async (res) => {
+      try {
+        const u = res.url();
+        const ct = (res.headers()['content-type'] || '').toLowerCase();
+        if (ct.includes('text/vtt') || ct.includes('subrip')) return;
+        const reqHeaders = res.request().headers();
+        if (
+          (ct.includes('mpegurl') || ct.includes('x-mpegurl')) &&
+          !/sub(title)?s?|caption|vtt|thumb/i.test(u) &&
+          !capturedStreams.some((s) => s.url === u)
+        ) {
+          capturedStreams.push({
+            url: u,
+            type: 'hls',
+            referer: reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/',
+            userAgent: reqHeaders['user-agent'] || DEFAULT_UA,
+          });
+        } else if (
+          ct.includes('video/mp4') &&
+          !u.includes('intro.mp4') &&
+          !u.includes('youtube') &&
+          !capturedStreams.some((s) => s.url === u)
+        ) {
+          capturedStreams.push({
+            url: u,
+            type: 'mp4',
+            referer: reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/',
+            userAgent: reqHeaders['user-agent'] || DEFAULT_UA,
+          });
+        }
+      } catch {
+        // ignore response inspect errors
+      }
+    });
 
     await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
     const playBtn = page.getByRole('button', { name: /^play$/i }).first();
@@ -596,6 +630,9 @@ function parseMediaPlaylist(text, baseUrl) {
   let mapUrl = null;
   let hasAes = false;
   const segments = [];
+  if (!text || !text.includes('#EXTM3U') || text.trimStart().startsWith('WEBVTT')) {
+    return { mapUrl, segments, hasAes };
+  }
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line) continue;
@@ -606,7 +643,7 @@ function parseMediaPlaylist(text, baseUrl) {
       const m = line.match(/URI="([^"]+)"/);
       if (m) mapUrl = new URL(m[1], baseUrl).toString();
     }
-    if (!line.startsWith('#')) {
+    if (!line.startsWith('#') && !line.includes(' ') && !line.includes('-->') && !/\.(vtt|srt)(\?|$)/i.test(line)) {
       segments.push(new URL(line, baseUrl).toString());
     }
   }
@@ -700,6 +737,9 @@ async function cmdDownload(streamUrl, referer, ua, outPartPath) {
     }
 
     const masterText = await fetchWithRetry(streamUrl, headers);
+    if (!masterText.includes('#EXTM3U')) {
+      throw new Error('Captured URL is not a valid HLS playlist (got subtitle/text instead)');
+    }
 
     let videoPlaylistUrl = streamUrl;
     let audioPlaylistUrl = null;
