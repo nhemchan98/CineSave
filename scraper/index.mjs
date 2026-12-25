@@ -4,10 +4,347 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
+const REMOTE_CONFIG_URL =
+  'https://raw.githubusercontent.com/nhemchan98/CineSave/main/sources.json';
+const CONFIG_CACHE_PATH = path.join(os.tmpdir(), 'film-download-sources-cache.json');
+const CONFIG_CACHE_TTL_MS = 30 * 60 * 1000;
+
+let TMDB_API_BASE = 'https://db.wecollege.net/3';
+let EMBED_BASE = 'https://www.vidy.st';
+let IMAGE_PROXY = 'https://wsrv.nl/?url=https://image.tmdb.org/t/p/';
+let DEFAULT_REFERER = `${EMBED_BASE}/`;
+
+function sanitizeConfig(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  if (typeof raw.tmdbApiBase === 'string' && raw.tmdbApiBase.startsWith('https://')) {
+    out.tmdbApiBase = raw.tmdbApiBase.replace(/\/+$/, '');
+  }
+  if (typeof raw.embedBase === 'string' && raw.embedBase.startsWith('https://')) {
+    out.embedBase = raw.embedBase.replace(/\/+$/, '');
+  }
+  if (typeof raw.imageProxy === 'string' && raw.imageProxy.startsWith('https://')) {
+    out.imageProxy = raw.imageProxy;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function applyConfigValues(cfg) {
+  if (!cfg) return;
+  if (cfg.tmdbApiBase) TMDB_API_BASE = cfg.tmdbApiBase;
+  if (cfg.embedBase) {
+    EMBED_BASE = cfg.embedBase;
+    DEFAULT_REFERER = `${EMBED_BASE}/`;
+  }
+  if (cfg.imageProxy) IMAGE_PROXY = cfg.imageProxy;
+}
+
+async function applyRemoteConfig() {
+  // 1. Fresh cache hit (no network wait)
+  try {
+    if (fs.existsSync(CONFIG_CACHE_PATH)) {
+      const cached = JSON.parse(fs.readFileSync(CONFIG_CACHE_PATH, 'utf8'));
+      const valid = sanitizeConfig(cached?.config);
+      if (valid) {
+        applyConfigValues(valid);
+        if (Date.now() - Number(cached?.ts || 0) < CONFIG_CACHE_TTL_MS) {
+          return;
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+
+  // 2. Refresh from remote sources.json with short timeout
+  try {
+    const r = await fetch(REMOTE_CONFIG_URL, {
+      headers: { 'User-Agent': DEFAULT_UA },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (r.ok) {
+      const valid = sanitizeConfig(await r.json());
+      if (valid) {
+        applyConfigValues(valid);
+        try {
+          fs.writeFileSync(
+            CONFIG_CACHE_PATH,
+            JSON.stringify({ ts: Date.now(), config: valid }),
+            'utf8'
+          );
+        } catch {}
+        return;
+      }
+    }
+  } catch {
+    // offline or not yet pushed — fall back silently
+  }
+
+  // 3. Local bundled sources.json fallback
+  try {
+    const localPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'sources.json');
+    if (fs.existsSync(localPath)) {
+      applyConfigValues(sanitizeConfig(JSON.parse(fs.readFileSync(localPath, 'utf8'))));
+    }
+  } catch {
+    // keep built-in defaults
+  }
+}
+
+const MOVIE_GENRE_IDS = {
+  action: 28,
+  adventure: 12,
+  animation: 16,
+  comedy: 35,
+  crime: 80,
+  documentary: 99,
+  drama: 18,
+  family: 10751,
+  fantasy: 14,
+  history: 36,
+  horror: 27,
+  music: 10402,
+  mystery: 9648,
+  romance: 10749,
+  'science-fiction': 878,
+  'sci-fi': 878,
+  thriller: 53,
+  war: 10752,
+  western: 37,
+};
+
+const TV_GENRE_IDS = {
+  action: 10759,
+  adventure: 10759,
+  animation: 16,
+  comedy: 35,
+  crime: 80,
+  documentary: 99,
+  drama: 18,
+  family: 10751,
+  kids: 10762,
+  mystery: 9648,
+  news: 10763,
+  reality: 10764,
+  'science-fiction': 10765,
+  'sci-fi': 10765,
+  fantasy: 10765,
+  soap: 10766,
+  talk: 10767,
+  war: 10768,
+  western: 37,
+};
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '').trim();
+}
+
+async function fetchJson(url) {
+  const r = await fetch(url, {
+    headers: { 'User-Agent': DEFAULT_UA },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) {
+    throw new Error(`API request failed (HTTP ${r.status})`);
+  }
+  return r.json();
+}
+
+function imageUrl(filePath, size = 'w342', quality = 65) {
+  if (!filePath) return '';
+  return `${IMAGE_PROXY}${size}${filePath}&output=webp&q=${quality}`;
+}
+
+function mapTmdbCard(item, forcedType) {
+  const type = forcedType || item.media_type;
+  const title = item.title || item.name || 'Untitled';
+  const date = item.release_date || item.first_air_date || '';
+  return {
+    id: `${type}-${item.id}`,
+    title,
+    year: date ? date.slice(0, 4) : '',
+    rating: item.vote_average ? Number(item.vote_average).toFixed(1) : '',
+    poster: imageUrl(item.poster_path, 'w342', 60),
+    backdrop: imageUrl(item.backdrop_path, 'w1280', 75),
+    overview: item.overview || '',
+    mediaType: type,
+    url: `${EMBED_BASE}/${type}/${item.id}`,
+  };
+}
+
+async function cmdHome() {
+  const today = new Date().toISOString().slice(0, 10);
+  const [trendingData, docsData, docSeriesData, moviesData, seriesData, animeData] = await Promise.all([
+    fetchJson(`${TMDB_API_BASE}/trending/all/week?language=en`),
+    fetchJson(
+      `${TMDB_API_BASE}/discover/movie?language=en&sort_by=popularity.desc&with_genres=99&vote_count.gte=10&release_date.lte=${today}&page=1`
+    ),
+    fetchJson(
+      `${TMDB_API_BASE}/discover/tv?language=en&sort_by=popularity.desc&with_genres=99&vote_count.gte=10&first_air_date.lte=${today}&page=1`
+    ),
+    fetchJson(
+      `${TMDB_API_BASE}/discover/movie?language=en&sort_by=popularity.desc&vote_count.gte=50&release_date.lte=${today}&page=1`
+    ),
+    fetchJson(
+      `${TMDB_API_BASE}/discover/tv?language=en&sort_by=popularity.desc&vote_count.gte=30&first_air_date.lte=${today}&page=1`
+    ),
+    fetchJson(
+      `${TMDB_API_BASE}/discover/tv?language=en&sort_by=popularity.desc&with_genres=16&with_original_language=ja&vote_count.gte=20&first_air_date.lte=${today}&page=1`
+    ),
+  ]);
+
+  const toCards = (data, forcedType) =>
+    (data.results || [])
+      .filter((item) => {
+        const t = forcedType || item.media_type;
+        return (t === 'movie' || t === 'tv') && item.poster_path && item.id;
+      })
+      .map((item) => mapTmdbCard(item, forcedType));
+
+  const trending = toCards(trendingData);
+  const featured = trending
+    .filter((m) => m.backdrop && m.overview)
+    .slice(0, 6);
+
+  console.log(
+    JSON.stringify({
+      ok: true,
+      featured: featured.length > 0 ? featured : trending.slice(0, 6),
+      rows: [
+        {
+          id: 'trending',
+          title: 'Trending This Week',
+          moreUrl: '',
+          items: trending.slice(0, 18),
+        },
+        {
+          id: 'documentary',
+          title: 'Documentaries',
+          moreUrl: `${EMBED_BASE}/browse/movie?genres=documentary`,
+          items: toCards(docsData, 'movie').slice(0, 18),
+        },
+        {
+          id: 'popular-movies',
+          title: 'Popular Movies',
+          moreUrl: `${EMBED_BASE}/browse/movie`,
+          items: toCards(moviesData, 'movie').slice(0, 18),
+        },
+        {
+          id: 'popular-series',
+          title: 'Popular Series',
+          moreUrl: `${EMBED_BASE}/browse/tv`,
+          items: toCards(seriesData, 'tv').slice(0, 18),
+        },
+        {
+          id: 'anime',
+          title: 'Anime',
+          moreUrl: `${EMBED_BASE}/browse/tv?genres=animation&lang=ja`,
+          items: toCards(animeData, 'tv').slice(0, 18),
+        },
+        {
+          id: 'doc-series',
+          title: 'Documentary Series',
+          moreUrl: `${EMBED_BASE}/browse/tv?genres=documentary`,
+          items: toCards(docSeriesData, 'tv').slice(0, 18),
+        },
+      ].filter((row) => row.items.length > 0),
+    })
+  );
+}
+
+async function cmdRecommend(mediaType, tmdbId) {
+  const type = mediaType === 'tv' ? 'tv' : 'movie';
+  const id = String(tmdbId || '').replace(/[^\d]/g, '');
+  if (!id) throw new Error('Missing TMDB ID');
+  const data = await fetchJson(
+    `${TMDB_API_BASE}/${type}/${id}/recommendations?language=en&page=1`
+  );
+  const movies = (data.results || [])
+    .filter((item) => item.poster_path && item.id)
+    .slice(0, 18)
+    .map((item) => mapTmdbCard(item, item.media_type || type));
+  console.log(JSON.stringify({ ok: true, movies }));
+}
+
+async function cmdDetails(mediaUrl) {
+  const ref = parseMediaRef(mediaUrl);
+  if (!ref) {
+    throw new Error('Invalid movie or TV URL');
+  }
+  const { mediaType, tmdbId } = ref;
+  const d = await fetchJson(
+    `${TMDB_API_BASE}/${mediaType}/${tmdbId}?language=en&append_to_response=credits,videos`
+  );
+  const title = d.title || d.name || 'Untitled';
+  const date = d.release_date || d.first_air_date || '';
+  const ratingNum = d.vote_average ? Number(d.vote_average) : 0;
+  const cast = (d.credits?.cast || [])
+    .slice(0, 18)
+    .map((c) => ({
+      id: c.id,
+      name: c.name || '',
+      character: c.character || '',
+      profile: imageUrl(c.profile_path, 'w185', 65),
+    }));
+  const allVideos = (d.videos?.results || []).filter(
+    (v) => v.site === 'YouTube' && v.key
+  );
+  const sortedVideos = [...allVideos].sort((a, b) => {
+    const score = (v) =>
+      v.type === 'Trailer' ? 0 : v.type === 'Teaser' ? 1 : v.type === 'Clip' ? 2 : 3;
+    return score(a) - score(b);
+  });
+  const videos = sortedVideos.slice(0, 6).map((v) => ({
+    key: v.key,
+    name: v.name || 'Trailer',
+    type: v.type || 'Video',
+    official: Boolean(v.official),
+  }));
+
+  console.log(
+    JSON.stringify({
+      ok: true,
+      id: `${mediaType}-${d.id || tmdbId}`,
+      tmdbId: Number(d.id || tmdbId),
+      mediaType,
+      title,
+      overview: d.overview || '',
+      year: date ? date.slice(0, 4) : '',
+      rating: ratingNum > 0 ? ratingNum.toFixed(1) : '',
+      matchPercent: ratingNum > 0 ? Math.min(99, Math.round(ratingNum * 10)) : 0,
+      runtime: d.runtime || (Array.isArray(d.episode_run_time) ? d.episode_run_time[0] : 0) || 0,
+      seasonsCount: d.number_of_seasons || 0,
+      episodesCount: d.number_of_episodes || 0,
+      status: d.status || '',
+      homepage:
+        typeof d.homepage === 'string' && /^https?:\/\//i.test(d.homepage.trim())
+          ? d.homepage.trim()
+          : '',
+      genres: (d.genres || []).map((g) => g.name).filter(Boolean),
+      poster: imageUrl(d.poster_path, 'w342', 75),
+      backdrop: imageUrl(d.backdrop_path, 'w1280', 80),
+      url: `${EMBED_BASE}/${mediaType}/${tmdbId}`,
+      cast,
+      videos,
+    })
+  );
+}
+
+function parseMediaRef(rawUrl) {
+  const parsed = new URL(rawUrl);
+  const pathMatch = parsed.pathname.match(/\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?/i);
+  if (!pathMatch) return null;
+  const mediaType = pathMatch[1].toLowerCase();
+  const tmdbId = pathMatch[2];
+  const season = parsed.searchParams.get('season') || pathMatch[3] || '1';
+  const episode = parsed.searchParams.get('episode') || pathMatch[4] || '1';
+  return { mediaType, tmdbId, season: Number(season) || 1, episode: Number(episode) || 1 };
+}
 
 async function launchBrowser() {
   return chromium.launch({
@@ -19,148 +356,117 @@ async function launchBrowser() {
 async function cmdBrowse(targetUrl) {
   if (targetUrl.startsWith('search:')) {
     const query = targetUrl.slice('search:'.length).trim();
-    const apiUrl = `https://db.wecollege.net/3/search/multi?language=en&page=1&query=${encodeURIComponent(query)}`;
-    const r = await fetch(apiUrl, {
-      headers: {
-        'User-Agent': DEFAULT_UA,
-        Origin: 'https://www.movy.sx',
-        Referer: 'https://www.movy.sx/',
-      },
-    });
-    const data = await r.json();
+    const apiUrl = `${TMDB_API_BASE}/search/multi?language=en&page=1&query=${encodeURIComponent(query)}`;
+    const data = await fetchJson(apiUrl);
     const movies = (data.results || [])
       .filter((item) => (item.media_type === 'movie' || item.media_type === 'tv') && item.poster_path)
-      .map((item) => {
-        const type = item.media_type;
-        const title = item.title || item.name || 'Untitled';
-        const date = item.release_date || item.first_air_date || '';
-        return {
-          id: `${type}-${item.id}`,
-          title,
-          year: date ? date.slice(0, 4) : '',
-          rating: item.vote_average ? Number(item.vote_average).toFixed(1) : '',
-          poster: `https://wsrv.nl/?url=https://image.tmdb.org/t/p/w342${item.poster_path}&output=webp&q=50`,
-          url: `https://www.movy.sx/${type}/${item.id}`,
-        };
-      });
+      .map((item) => mapTmdbCard(item));
     console.log(JSON.stringify({ ok: true, movies }));
     return;
   }
 
-  const browser = await launchBrowser();
+  let mediaType = 'movie';
+  let genreSlug = '';
+  let langCode = '';
+  let page = 1;
   try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForTimeout(3000);
-
-    const movies = await page.evaluate(() => {
-      const seen = new Set();
-      const results = [];
-      const anchors = document.querySelectorAll('a[href*="/movie/"], a[href*="/tv/"]');
-      for (const a of anchors) {
-        const img = a.querySelector('img');
-        if (!img) continue;
-        const href = a.href;
-        if (!href || seen.has(href)) continue;
-        seen.add(href);
-
-        const poster = img.src || img.getAttribute('data-src') || '';
-        if (!poster) continue;
-        const lines = (a.innerText || '')
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .filter((s) => s.toLowerCase() !== 'recently added');
-
-        const title = lines[0] || img.alt || 'Untitled';
-        const metaLine = lines.slice(1).join(' ');
-        const yearMatch = metaLine.match(/\b(19\d{2}|20\d{2})\b/);
-        const ratingMatch = metaLine.match(/\b(\d\.\d)\b/);
-        const idMatch = href.match(/\/(movie|tv)\/(\d+)/);
-
-        results.push({
-          id: idMatch ? `${idMatch[1]}-${idMatch[2]}` : href,
-          title,
-          year: yearMatch ? yearMatch[1] : '',
-          rating: ratingMatch ? ratingMatch[1] : '',
-          poster,
-          url: href,
-        });
-      }
-      return results;
-    });
-
-    console.log(JSON.stringify({ ok: true, movies }));
-  } finally {
-    await browser.close();
+    const parsed = new URL(targetUrl);
+    const m = parsed.pathname.match(/\/browse\/(movie|tv)/i);
+    if (m) mediaType = m[1].toLowerCase();
+    genreSlug = (parsed.searchParams.get('genres') || parsed.searchParams.get('genre') || '').toLowerCase();
+    langCode = (parsed.searchParams.get('lang') || '').toLowerCase().replace(/[^a-z-]/g, '');
+    const p = Number(parsed.searchParams.get('page') || '1');
+    if (Number.isFinite(p) && p >= 1) page = Math.floor(p);
+  } catch {
+    throw new Error(`Invalid browse URL: ${targetUrl}`);
   }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const genreMap = mediaType === 'tv' ? TV_GENRE_IDS : MOVIE_GENRE_IDS;
+  const genreId = /^\d+$/.test(genreSlug) ? genreSlug : genreMap[genreSlug];
+  const minVotes =
+    langCode === 'km'
+      ? 2
+      : langCode === 'th' || langCode === 'zh'
+      ? 5
+      : genreSlug === 'documentary' || genreId === 99 || genreId === '99'
+      ? 10
+      : mediaType === 'tv'
+      ? 20
+      : 30;
+  const params = new URLSearchParams({
+    language: 'en',
+    sort_by: 'popularity.desc',
+    'vote_count.gte': String(minVotes),
+    [mediaType === 'tv' ? 'first_air_date.lte' : 'release_date.lte']: today,
+    page: String(page),
+  });
+  if (genreId) params.set('with_genres', String(genreId));
+  if (langCode) params.set('with_original_language', langCode);
+
+  const apiUrl = `${TMDB_API_BASE}/discover/${mediaType}?${params.toString()}`;
+  const data = await fetchJson(apiUrl);
+  const movies = (data.results || [])
+    .filter((item) => item.poster_path && item.id)
+    .map((item) => mapTmdbCard(item, mediaType));
+  console.log(JSON.stringify({ ok: true, movies }));
 }
 
 async function cmdEpisodes(tvUrl, seasonNum) {
-  const browser = await launchBrowser();
-  try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    await page.goto(tvUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForTimeout(2000);
-
-    if (seasonNum && Number(seasonNum) > 1) {
-      const seasonBtn = page.locator('button', { hasText: /^Season\s+\d+/i }).first();
-      if (await seasonBtn.count()) {
-        await seasonBtn.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(400);
-        const opt = page.locator('button, [role="option"], [role="menuitem"]', {
-          hasText: new RegExp(`^Season\\s+${seasonNum}$`, 'i'),
-        }).first();
-        if (await opt.count()) {
-          await opt.click({ force: true }).catch(() => {});
-          await page.waitForTimeout(1500);
-        }
-      }
-    }
-
-    const data = await page.evaluate(() => {
-      const h1 = document.querySelector('h1');
-      const title = h1 ? h1.innerText.trim() : document.title.replace(/\s*\|\s*Movy.*$/i, '').trim();
-      const seasonBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-        /^Season\s+\d+/i.test(b.innerText?.trim() || '')
-      );
-      const currentSeason = seasonBtn ? Number((seasonBtn.innerText.match(/\d+/) || [1])[0]) : 1;
-
-      const episodes = [];
-      for (const btn of document.querySelectorAll('button')) {
-        const txt = (btn.innerText || '').trim();
-        const m = txt.match(/^(.*?)Episode\s+(\d+)\s*·?\s*(.*)$/is);
-        if (m) {
-          const cleanTitle = m[1].trim().replace(/^\d+\.\d+\s*/, '');
-          episodes.push({
-            episode: Number(m[2]),
-            title: cleanTitle || `Episode ${m[2]}`,
-            duration: m[3].trim(),
-          });
-        }
-      }
-      return { title, currentSeason, episodes };
-    });
-
-    console.log(JSON.stringify({ ok: true, ...data }));
-  } finally {
-    await browser.close();
+  const ref = parseMediaRef(tvUrl);
+  if (!ref || ref.mediaType !== 'tv') {
+    throw new Error('Invalid TV series URL');
   }
+  const season = Number(seasonNum) > 0 ? Math.floor(Number(seasonNum)) : 1;
+  const [showData, seasonData] = await Promise.all([
+    fetchJson(`${TMDB_API_BASE}/tv/${ref.tmdbId}?language=en`).catch(() => ({})),
+    fetchJson(`${TMDB_API_BASE}/tv/${ref.tmdbId}/season/${season}?language=en`),
+  ]);
+
+  const episodes = (seasonData.episodes || []).map((ep) => ({
+    episode: Number(ep.episode_number),
+    title: ep.name || `Episode ${ep.episode_number}`,
+    duration: ep.runtime ? `${ep.runtime}m` : '',
+  }));
+
+  console.log(
+    JSON.stringify({
+      ok: true,
+      title: showData.name || seasonData.name || '',
+      currentSeason: season,
+      episodes,
+    })
+  );
 }
 
 async function cmdExtract(movieUrl) {
-  const parsed = new URL(movieUrl);
-  const reqSeason = parsed.searchParams.get('season');
-  const reqEpisode = parsed.searchParams.get('episode');
-  parsed.searchParams.delete('season');
-  parsed.searchParams.delete('episode');
-  const cleanUrl = parsed.toString();
+  const mediaRef = parseMediaRef(movieUrl);
+  if (!mediaRef) {
+    throw new Error('Invalid movie or TV URL');
+  }
+  const { mediaType, tmdbId, season, episode } = mediaRef;
+  const vidyUrl =
+    mediaType === 'tv'
+      ? `${EMBED_BASE}/tv/${tmdbId}/${season}/${episode}?autoplay=true`
+      : `${EMBED_BASE}/movie/${tmdbId}?autoplay=true`;
+
+  const meta = { title: '', poster: '' };
+  const metaPromise = fetchJson(`${TMDB_API_BASE}/${mediaType}/${tmdbId}?language=en`)
+    .then((info) => {
+      meta.title = info.title || info.name || '';
+      if (info.poster_path) {
+        meta.poster = imageUrl(info.poster_path, 'w342', 50);
+      }
+    })
+    .catch(() => {
+      // metadata lookup is best-effort
+    });
 
   const browser = await launchBrowser();
   let closing = false;
   let upstream500 = false;
+  let sourceAttempts = 0;
+  let lastSourceTs = 0;
   let context = null;
   let page = null;
   try {
@@ -178,7 +484,7 @@ async function cmdExtract(movieUrl) {
         if (!capturedSubtitles.some((s) => s.url === u)) {
           capturedSubtitles.push({
             url: u,
-            referer: headers['referer'] || 'https://www.movy.sx/',
+            referer: headers['referer'] || DEFAULT_REFERER,
           });
         }
       } else if (u.includes('.mp4') && !u.includes('intro.mp4') && !u.includes('youtube')) {
@@ -186,7 +492,7 @@ async function cmdExtract(movieUrl) {
           capturedStreams.push({
             url: u,
             type: 'mp4',
-            referer: headers['referer'] || headers['origin'] || 'https://www.movy.sx/',
+            referer: headers['referer'] || headers['origin'] || DEFAULT_REFERER,
             userAgent: headers['user-agent'] || DEFAULT_UA,
           });
         }
@@ -198,12 +504,16 @@ async function cmdExtract(movieUrl) {
       if (closing) return;
       try {
         const u = res.url();
-        if (u.includes('/sources') && res.status() >= 500) {
-          upstream500 = true;
+        if (u.includes('/sources')) {
+          sourceAttempts++;
+          lastSourceTs = Date.now();
+          if (res.status() >= 500) {
+            upstream500 = true;
+          }
         }
         const ct = (res.headers()['content-type'] || '').toLowerCase();
         const reqHeaders = res.request().headers();
-        const ref = reqHeaders['referer'] || reqHeaders['origin'] || 'https://www.movy.sx/';
+        const ref = reqHeaders['referer'] || reqHeaders['origin'] || DEFAULT_REFERER;
         if (ct.includes('text/vtt') || ct.includes('subrip')) {
           if (!u.includes('thumbs.vtt') && !capturedSubtitles.some((s) => s.url === u)) {
             capturedSubtitles.push({ url: u, referer: ref });
@@ -246,117 +556,33 @@ async function cmdExtract(movieUrl) {
       }
     });
 
-    await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const playBtn = page.getByRole('button', { name: /^play$/i }).first();
-    await playBtn.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
-    await page.waitForTimeout(1500);
-
-    if (reqSeason && Number(reqSeason) > 1) {
-      const seasonBtn = page.locator('button', { hasText: /^Season\s+\d+/i }).first();
-      if (await seasonBtn.count()) {
-        await seasonBtn.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(400);
-        const opt = page.locator('button, [role="option"], [role="menuitem"]', {
-          hasText: new RegExp(`^Season\\s+${reqSeason}$`, 'i'),
-        }).first();
-        if (await opt.count()) {
-          await opt.click({ force: true }).catch(() => {});
-          await page.waitForTimeout(1500);
-        }
-      }
+    await page.goto(vidyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    if (!meta.title) {
+      meta.title = await page.title().catch(() => '');
     }
 
-    if (reqEpisode) {
-      const epBtn = page.locator('button', {
-        hasText: new RegExp(`Episode\\s+${reqEpisode}\\b`, 'i'),
-      }).first();
-      if (await epBtn.count()) {
-        await epBtn.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(800);
-      }
-    }
-
-    const meta = await page.evaluate(() => {
-      const h1 = document.querySelector('h1');
-      const img = document.querySelector('img[src*="tmdb"], img[src*="/img/"]');
-      return {
-        title: h1 ? h1.innerText.trim() : document.title.replace(/\s*\|\s*Movy.*$/i, '').trim(),
-        poster: img ? img.src : '',
-      };
-    });
-
-    // Click the Play button
-    if (await playBtn.count()) {
-      const isDisabled = await playBtn.isDisabled().catch(() => false);
-      if (isDisabled) {
-        console.log(
-          JSON.stringify({
-            ok: false,
-            error: 'This title is not playable yet (Play button is disabled / unreleased).',
-            title: meta.title,
-          })
-        );
-        return;
-      }
-      await playBtn.click({ force: true });
-    }
-
-    // Wait up to 22 seconds for a stream URL to appear (retry Play click if needed)
-    const deadline = Date.now() + 22000;
-    let retries = 0;
+    const startWait = Date.now();
+    const maxDeadline = startWait + 45000;
+    let deadline = startWait + 30000;
+    let clicks = 0;
     while (Date.now() < deadline && capturedStreams.length === 0) {
-      await page.waitForTimeout(500);
-      const elapsed = 22000 - (deadline - Date.now());
-      if (retries === 0 && elapsed > 3500) {
-        retries = 1;
-        if (await playBtn.count()) {
-          await playBtn.click({ force: true }).catch(() => {});
-        }
-      } else if (retries === 1 && elapsed > 7500) {
-        retries = 2;
-        if (await playBtn.count()) {
-          await playBtn.click({ force: true }).catch(() => {});
-        }
-      } else if (retries === 2 && elapsed > 12000) {
-        retries = 3;
+      await page.waitForTimeout(250);
+      const now = Date.now();
+      const elapsed = now - startWait;
+      // Extend wait while Vidy.st is actively cycling across failing server nodes
+      if (lastSourceTs > 0 && now - lastSourceTs < 6000) {
+        deadline = Math.min(maxDeadline, Math.max(deadline, now + 8000));
+      }
+      // Only click to kick off playback if no /sources request has fired yet
+      if (sourceAttempts === 0 && ((clicks === 0 && elapsed > 8000) || (clicks === 1 && elapsed > 16000))) {
+        clicks++;
         await page.mouse.click(640, 360).catch(() => {});
       }
     }
-    // Give brief window for master vs variant or subtitles
     if (capturedStreams.length > 0) {
-      const hasMaster = capturedStreams.some((s) => s.url.includes('master') && s.type === 'hls');
-      await page.waitForTimeout(hasMaster ? 500 : 1200);
+      await page.waitForTimeout(400);
     }
-
-    if (capturedStreams.length === 0) {
-      const mMatch = cleanUrl.match(/\/(movie|tv)\/(\d+)/i);
-      if (mMatch) {
-        const mediaType = mMatch[1].toLowerCase();
-        const tmdbId = mMatch[2];
-        const vidyUrl =
-          mediaType === 'tv'
-            ? `https://www.vidy.st/tv/${tmdbId}/${reqSeason || 1}/${reqEpisode || 1}?autoplay=true`
-            : `https://www.vidy.st/movie/${tmdbId}?autoplay=true`;
-        try {
-          await page.goto(vidyUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
-          const vDeadline = Date.now() + 16000;
-          let vClicks = 0;
-          while (Date.now() < vDeadline && capturedStreams.length === 0) {
-            await page.waitForTimeout(500);
-            const elapsed = 16000 - (vDeadline - Date.now());
-            if ((vClicks === 0 && elapsed > 2500) || (vClicks === 1 && elapsed > 6500)) {
-              vClicks++;
-              await page.mouse.click(640, 360).catch(() => {});
-            }
-          }
-          if (capturedStreams.length > 0) {
-            await page.waitForTimeout(1200);
-          }
-        } catch {
-          // ignore fallback navigation errors
-        }
-      }
-    }
+    await Promise.race([metaPromise, new Promise((r) => setTimeout(r, 800))]);
 
     if (capturedStreams.length === 0) {
       const iframes = await page.evaluate(() =>
@@ -505,7 +731,7 @@ function cmdProxy(port) {
       }
 
       let target = reqUrl.searchParams.get('url');
-      let referer = reqUrl.searchParams.get('ref') || 'https://www.movy.sx/';
+      let referer = reqUrl.searchParams.get('ref') || DEFAULT_REFERER;
       let ua = reqUrl.searchParams.get('ua') || DEFAULT_UA;
 
       if (reqUrl.pathname.startsWith('/s/')) {
@@ -615,6 +841,11 @@ function cmdProxy(port) {
   server.listen(port, '127.0.0.1', () => {
     console.log(`PROXY_READY:${port}`);
   });
+
+  // Exit immediately if parent app terminates or force-closes the stdin pipe
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('close', () => process.exit(0));
 }
 
 async function fetchWithRetry(url, headers, retries = 6) {
@@ -712,7 +943,7 @@ async function downloadSegmentList(urls, headers, outFile, concurrency, tmpDir, 
 async function cmdDownload(streamUrl, referer, ua, outPartPath) {
   const headers = {
     'User-Agent': ua || DEFAULT_UA,
-    Referer: referer || 'https://www.movy.sx/',
+    Referer: referer || DEFAULT_REFERER,
   };
   try {
     headers.Origin = new URL(headers.Referer).origin;
@@ -893,20 +1124,57 @@ async function cmdDownload(streamUrl, referer, ua, outPartPath) {
 }
 
 const [, , cmd, arg, arg2, arg3, arg4] = process.argv;
-if (cmd === 'browse') {
-  await cmdBrowse(arg || 'https://www.movy.sx/browse/movie?genres=documentary');
+if (cmd !== 'proxy' && cmd !== 'download') {
+  await applyRemoteConfig();
+}
+if (cmd === 'home') {
+  try {
+    await cmdHome();
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
+} else if (cmd === 'recommend') {
+  try {
+    await cmdRecommend(arg, arg2);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
+} else if (cmd === 'details') {
+  if (!arg) {
+    console.log(JSON.stringify({ ok: false, error: 'Missing media URL' }));
+    process.exit(0);
+  }
+  try {
+    await cmdDetails(arg);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
+} else if (cmd === 'browse') {
+  try {
+    await cmdBrowse(arg || `${EMBED_BASE}/browse/movie?genres=documentary`);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
 } else if (cmd === 'episodes') {
   if (!arg) {
-    console.error(JSON.stringify({ ok: false, error: 'Missing TV URL' }));
-    process.exit(1);
+    console.log(JSON.stringify({ ok: false, error: 'Missing TV URL' }));
+    process.exit(0);
   }
-  await cmdEpisodes(arg, arg2);
+  try {
+    await cmdEpisodes(arg, arg2);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
 } else if (cmd === 'extract') {
   if (!arg) {
-    console.error(JSON.stringify({ ok: false, error: 'Missing movie URL' }));
-    process.exit(1);
+    console.log(JSON.stringify({ ok: false, error: 'Missing movie URL' }));
+    process.exit(0);
   }
-  await cmdExtract(arg);
+  try {
+    await cmdExtract(arg);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, error: stripAnsi(err?.message || err) }));
+  }
 } else if (cmd === 'download') {
   if (!arg || !arg4) {
     console.error('Usage: node index.mjs download <streamUrl> <referer> <ua> <outPartPath>');

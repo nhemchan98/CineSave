@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import Hls from 'hls.js';
@@ -21,53 +22,34 @@ import {
   PlusCircle,
   FolderCog,
   FolderOpen,
-  SkipForward,
   Layers,
   Bookmark,
   History,
-  PictureInPicture2,
   RefreshCw,
   ArrowUp,
+  Settings,
+  ChevronRight,
+  Minus,
+  Square,
+  Copy,
+  RotateCw,
 } from 'lucide-react';
+import type {
+  DownloadedItem,
+  DownloadProgress,
+  EpisodeItem,
+  HistoryItem,
+  HomeFeedResult,
+  HomeRow,
+  MediaDetails,
+  MovieCard,
+  StreamResult,
+} from './types';
+import { HeroCarousel } from './components/HeroCarousel';
+import { DetailModal } from './components/DetailModal';
+import { SettingsModal } from './components/SettingsModal';
+import { VideoPlayer, type PlayerState } from './components/VideoPlayer';
 import './App.css';
-
-interface MovieCard {
-  id: string;
-  title: string;
-  year: string;
-  rating: string;
-  poster: string;
-  url: string;
-}
-
-interface SubtitleTrack {
-  url: string;
-  referer?: string;
-}
-
-interface StreamResult {
-  ok: boolean;
-  title?: string;
-  poster?: string;
-  streamUrl?: string;
-  streamType?: 'hls' | 'mp4';
-  referer?: string;
-  userAgent?: string;
-  subtitles?: SubtitleTrack[];
-  error?: string;
-}
-
-interface DownloadedItem {
-  id: string;
-  title: string;
-  folder: string;
-  poster: string;
-  local_poster: string;
-  local_subtitle: string;
-  filename: string;
-  path: string;
-  size_bytes: number;
-}
 
 interface OfflineGroup {
   name: string;
@@ -76,40 +58,61 @@ interface OfflineGroup {
   items: DownloadedItem[];
 }
 
-interface DownloadProgress {
-  id: string;
-  title?: string;
-  status: 'queued' | 'downloading' | 'completed' | 'error' | 'cancelled';
-  percent?: number;
-  time_str?: string;
-  size_str?: string;
-  detail: string;
-}
-
 interface QueuedDownload {
   movie: MovieCard;
 }
 
 const PRESET_SOURCES = [
-  { label: 'Documentary', url: 'https://www.movy.sx/browse/movie?genres=documentary' },
-  { label: 'Doc Series', url: 'https://www.movy.sx/browse/tv?genres=documentary' },
-  { label: 'Adventure', url: 'https://www.movy.sx/browse/movie?genres=adventure' },
-  { label: 'Animation', url: 'https://www.movy.sx/browse/movie?genres=animation' },
-  { label: 'Family', url: 'https://www.movy.sx/browse/movie?genres=family' },
-  { label: 'History', url: 'https://www.movy.sx/browse/movie?genres=history' },
-  { label: 'Science & Nature', url: 'https://www.movy.sx/browse/movie?genres=science-fiction' },
+  { label: 'Documentary', url: 'https://www.vidy.st/browse/movie?genres=documentary' },
+  { label: 'Doc Series', url: 'https://www.vidy.st/browse/tv?genres=documentary' },
+  { label: 'Anime', url: 'https://www.vidy.st/browse/tv?genres=animation&lang=ja' },
+  { label: 'Adventure', url: 'https://www.vidy.st/browse/movie?genres=adventure' },
+  { label: 'Animation', url: 'https://www.vidy.st/browse/movie?genres=animation' },
+  { label: 'Family', url: 'https://www.vidy.st/browse/movie?genres=family' },
+  { label: 'History', url: 'https://www.vidy.st/browse/movie?genres=history' },
+  { label: 'Science & Nature', url: 'https://www.vidy.st/browse/movie?genres=science-fiction' },
 ];
 
-interface EpisodeItem {
-  episode: number;
-  title: string;
-  duration: string;
+const LANG_FILTERS = [
+  { label: 'All Regions', code: '' },
+  { label: 'English', code: 'en' },
+  { label: 'Korean', code: 'ko' },
+  { label: 'Japanese', code: 'ja' },
+  { label: 'Chinese', code: 'zh' },
+  { label: 'Thai', code: 'th' },
+  { label: 'Khmer', code: 'km' },
+];
+
+function withLangParam(baseUrl: string, lang: string): string {
+  try {
+    const u = new URL(baseUrl);
+    if (lang) u.searchParams.set('lang', lang);
+    else u.searchParams.delete('lang');
+    u.searchParams.delete('page');
+    return u.toString();
+  } catch {
+    return baseUrl;
+  }
 }
 
-interface HistoryItem extends MovieCard {
-  watchedAt: number;
-  progressSec?: number;
-  durationSec?: number;
+function fuzzyMatch(query: string, text: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const hay = (text || '').toLowerCase();
+  if (hay.includes(q)) return true;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.every((tok) => hay.includes(tok))) return true;
+  // Subsequence fallback (e.g. "jfr ep" -> "Jeffrey Epstein")
+  let qi = 0;
+  for (let i = 0; i < hay.length && qi < q.length; i++) {
+    if (q[qi] === ' ') {
+      qi++;
+      i--;
+      continue;
+    }
+    if (hay[i] === q[qi]) qi++;
+  }
+  return qi >= q.length;
 }
 
 function formatBytes(bytes: number): string {
@@ -131,6 +134,89 @@ function formatSizeStr(raw?: string): string {
   return raw;
 }
 
+function parseSizeBytes(raw?: string): number {
+  if (!raw) return 0;
+  const m = raw.match(/([\d.]+)\s*(GiB|GB|MiB|MB|KiB|KB|B)\b/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === 'gib' || unit === 'gb') return val * 1024 * 1024 * 1024;
+  if (unit === 'mib' || unit === 'mb') return val * 1024 * 1024;
+  if (unit === 'kib' || unit === 'kb') return val * 1024;
+  return val;
+}
+
+function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0 || sec > 86400) return '';
+  const total = Math.round(sec);
+  if (total < 60) return `~${total}s left`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return `~${m}m ${s}s left`;
+  const h = Math.floor(m / 60);
+  return `~${h}h ${m % 60}m left`;
+}
+
+const PLAYER_PREFS_KEY = 'fd_player_prefs';
+
+function readPlayerPrefs(): { playbackRate: number; volume: number; muted: boolean } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PLAYER_PREFS_KEY) || '{}');
+    return {
+      playbackRate: Number(raw.playbackRate) || 1,
+      volume: typeof raw.volume === 'number' ? Math.max(0, Math.min(1, raw.volume)) : 1,
+      muted: Boolean(raw.muted),
+    };
+  } catch {
+    return { playbackRate: 1, volume: 1, muted: false };
+  }
+}
+
+function parseExternalWatchLink(raw: string): {
+  mediaType?: 'movie' | 'tv';
+  tmdbId: string;
+  season?: number;
+  episode?: number;
+} | null {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed) && !/^(www\.)?(1tube\.org|vidy\.st|themoviedb\.org|movy\.sx)\//i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+
+    if (host === '1tube.org') {
+      const m = u.pathname.match(/^\/watch\/(\d+)(?:\/(\d+)\/(\d+))?/i);
+      if (!m) return null;
+      const tParam = (u.searchParams.get('type') || '').toLowerCase();
+      const hasEp = Boolean(m[2] && m[3]);
+      return {
+        mediaType: hasEp ? 'tv' : tParam === 'tv' ? 'tv' : tParam === 'movie' ? 'movie' : undefined,
+        tmdbId: m[1],
+        season: m[2] ? Number(m[2]) : undefined,
+        episode: m[3] ? Number(m[3]) : undefined,
+      };
+    }
+
+    if (host === 'vidy.st' || host === 'movy.sx' || host === 'themoviedb.org') {
+      const m = u.pathname.match(/\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?/i);
+      if (!m) return null;
+      const qSeason = Number(u.searchParams.get('season') || m[3] || 0);
+      const qEpisode = Number(u.searchParams.get('episode') || m[4] || 0);
+      return {
+        mediaType: m[1].toLowerCase() === 'tv' ? 'tv' : 'movie',
+        tmdbId: m[2],
+        season: qSeason > 0 ? qSeason : undefined,
+        episode: qEpisode > 0 ? qEpisode : undefined,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function withPageParam(baseUrl: string, page: number): string {
   if (page <= 1) return baseUrl;
   try {
@@ -144,7 +230,20 @@ function withPageParam(baseUrl: string, page: number): string {
 
 export default function App() {
   const [tab, setTab] = useState<'browse' | 'library' | 'history' | 'watchlist'>('browse');
+  const [homeMode, setHomeMode] = useState(true);
+  const [homeFeatured, setHomeFeatured] = useState<MovieCard[]>([]);
+  const [homeRows, setHomeRows] = useState<HomeRow[]>([]);
+  const [loadingHome, setLoadingHome] = useState(false);
+  const [recommended, setRecommended] = useState<{ seedTitle: string; items: MovieCard[] } | null>(null);
+  const [dlStats, setDlStats] = useState<Record<string, { speedBps: number; etaSec: number }>>({});
+  const [scrolled, setScrolled] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [detailMovie, setDetailMovie] = useState<MovieCard | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{ season?: number; episode?: number }>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [browseUrl, setBrowseUrl] = useState(PRESET_SOURCES[0].url);
+  const [selectedLang, setSelectedLang] = useState('');
+  const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [lastCategoryUrl, setLastCategoryUrl] = useState(PRESET_SOURCES[0].url);
   const [pageNum, setPageNum] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -178,32 +277,20 @@ export default function App() {
   const [maxConcurrent, setMaxConcurrent] = useState<number>(1);
   const [downloadQueue, setDownloadQueue] = useState<QueuedDownload[]>([]);
   const [runningCount, setRunningCount] = useState(0);
-  const [extractingId, setExtractingId] = useState<string | null>(null);
-  const [extractingAction, setExtractingAction] = useState<'play' | 'download' | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updatePercent, setUpdatePercent] = useState<number | null>(null);
   const [appVersion, setAppVersion] = useState('0.1.1');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNote, setUpdateNote] = useState('');
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const [playbackRate, setPlaybackRate] = useState(() => readPlayerPrefs().playbackRate);
   const [showSearchHero, setShowSearchHero] = useState(false);
   const [switchingServer, setSwitchingServer] = useState(false);
+  const [playerError, setPlayerError] = useState('');
   const [sortBy, setSortBy] = useState<'default' | 'rating' | 'year' | 'title'>('default');
   const [showScrollTop, setShowScrollTop] = useState(false);
 
-  const [playerState, setPlayerState] = useState<{
-    key: string;
-    title: string;
-    src: string;
-    isHls: boolean;
-    subtitles: string[];
-    playlist?: DownloadedItem[];
-    playlistIndex?: number;
-    vidyEmbedUrl?: string;
-    useVidyEmbed?: boolean;
-    movie?: MovieCard;
-  } | null>(null);
+  const [playerState, setPlayerState] = useState<PlayerState | null>(null);
 
   const [offlineGroupModal, setOfflineGroupModal] = useState<string | null>(null);
 
@@ -221,12 +308,41 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const cancelledIdsRef = useRef<Set<string>>(new Set());
-  const lastSavedRef = useRef(0);
+  const activePlayerKeyRef = useRef<string>('');
+  const downloadMoviesRef = useRef<Record<string, MovieCard>>({});
+  const dlRateRef = useRef<Record<string, { bytes: number; ts: number; bps: number }>>({});
+  const lastRecSeedRef = useRef('');
 
   useEffect(() => {
-    const onScroll = () => setShowScrollTop(window.scrollY > 480);
+    const onScroll = () => {
+      setShowScrollTop(window.scrollY > 480);
+      setScrolled(window.scrollY > 36);
+    };
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    try {
+      const prev = JSON.parse(localStorage.getItem(PLAYER_PREFS_KEY) || '{}');
+      localStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify({ ...prev, playbackRate }));
+    } catch {}
+  }, [playbackRate]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    try {
+      const win = getCurrentWindow();
+      win.isMaximized().then(setIsMaximized).catch(() => {});
+      win.onResized(() => {
+        win.isMaximized().then(setIsMaximized).catch(() => {});
+      }).then((fn) => {
+        unlisten = fn;
+      }).catch(() => {});
+    } catch {}
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -238,6 +354,18 @@ export default function App() {
   }, [watchHistory]);
 
   useEffect(() => {
+    const hasOverlay = Boolean(
+      detailMovie || settingsOpen || playerState || seriesModal || offlineGroupModal
+    );
+    if (!hasOverlay) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [detailMovie, settingsOpen, playerState, seriesModal, offlineGroupModal]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
@@ -247,6 +375,7 @@ export default function App() {
         if (e.key === 'Escape') {
           e.preventDefault();
           setSwitchingServer(false);
+          setPlayerError('');
           setPlayerState(null);
           return;
         }
@@ -275,7 +404,9 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
-        if (offlineGroupModal) setOfflineGroupModal(null);
+        if (settingsOpen) setSettingsOpen(false);
+        else if (detailMovie) setDetailMovie(null);
+        else if (offlineGroupModal) setOfflineGroupModal(null);
         else if (seriesModal) setSeriesModal(null);
         return;
       }
@@ -288,7 +419,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playerState, offlineGroupModal, seriesModal]);
+  }, [playerState, offlineGroupModal, seriesModal, detailMovie, settingsOpen]);
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
@@ -296,7 +427,7 @@ export default function App() {
       .then(setProxyPort)
       .catch(() => {});
 
-    loadCatalog(PRESET_SOURCES[0].url);
+    loadHomeFeed();
     refreshLibrary();
 
     check()
@@ -308,6 +439,32 @@ export default function App() {
     const unlistenPromise = listen<DownloadProgress>('download-progress', (event) => {
       const payload = event.payload;
       setProgressMap((prev) => ({ ...prev, [payload.id]: payload }));
+      if (payload.status === 'downloading') {
+        const bytes = parseSizeBytes(payload.size_str);
+        const now = Date.now();
+        const prevRate = dlRateRef.current[payload.id];
+        if (bytes > 0 && prevRate && now - prevRate.ts >= 450 && bytes >= prevRate.bytes) {
+          const instBps = ((bytes - prevRate.bytes) * 1000) / (now - prevRate.ts);
+          const bps = prevRate.bps > 0 ? prevRate.bps * 0.6 + instBps * 0.4 : instBps;
+          dlRateRef.current[payload.id] = { bytes, ts: now, bps };
+          let etaSec = 0;
+          if (payload.percent && payload.percent > 1 && payload.percent < 100 && bps > 0) {
+            const totalEst = bytes / (payload.percent / 100);
+            etaSec = (totalEst - bytes) / bps;
+          }
+          setDlStats((prev) => ({ ...prev, [payload.id]: { speedBps: bps, etaSec } }));
+        } else if (bytes > 0 && !prevRate) {
+          dlRateRef.current[payload.id] = { bytes, ts: now, bps: 0 };
+        }
+      } else {
+        delete dlRateRef.current[payload.id];
+        setDlStats((prev) => {
+          if (!(payload.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[payload.id];
+          return next;
+        });
+      }
       if (payload.status === 'completed') {
         refreshLibrary();
       }
@@ -325,8 +482,12 @@ export default function App() {
   }, [playbackRate, playerState]);
 
   useEffect(() => {
+    activePlayerKeyRef.current = playerState?.key || '';
+  }, [playerState?.key]);
+
+  useEffect(() => {
     const video = videoRef.current;
-    if (!video || !playerState || playerState.useVidyEmbed) {
+    if (!video || !playerState || playerState.useVidyEmbed || !playerState.src) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -430,7 +591,7 @@ export default function App() {
   }, [showDownloadsMenu]);
 
   useEffect(() => {
-    if (tab !== 'browse' || loadingCatalog || loadingMore || isWebSearch || !hasMore || movies.length === 0) return;
+    if (tab !== 'browse' || homeMode || loadingCatalog || loadingMore || isWebSearch || !hasMore || movies.length === 0) return;
     const el = loadMoreRef.current;
     if (!el) return;
     const obs = new IntersectionObserver(
@@ -445,7 +606,32 @@ export default function App() {
     return () => obs.disconnect();
   }, [tab, loadingCatalog, loadingMore, isWebSearch, hasMore, movies.length, pageNum, browseUrl]);
 
+  async function loadHomeFeed() {
+    setHomeMode(true);
+    setIsWebSearch(false);
+    setLoadingHome(true);
+    setApiStatus('checking');
+    setCatalogError('');
+    try {
+      const res = await invoke<HomeFeedResult>('fetch_home_feed');
+      if (res.ok) {
+        setHomeFeatured(res.featured || []);
+        setHomeRows(res.rows || []);
+        setApiStatus('online');
+      } else {
+        setApiStatus('offline');
+        setCatalogError(res.error || 'Failed to load home feed');
+      }
+    } catch (err) {
+      setApiStatus('offline');
+      setCatalogError(String(err));
+    } finally {
+      setLoadingHome(false);
+    }
+  }
+
   async function loadCatalog(url: string) {
+    setHomeMode(false);
     setBrowseUrl(url);
     const webSearch = url.startsWith('search:');
     setIsWebSearch(webSearch);
@@ -463,10 +649,13 @@ export default function App() {
       );
       if (res.ok) {
         setMovies(res.movies);
+        setApiStatus('online');
       } else {
+        setApiStatus('offline');
         setCatalogError(res.error || 'Failed to load catalog');
       }
     } catch (err) {
+      setApiStatus('offline');
       setCatalogError(String(err));
     } finally {
       setLoadingCatalog(false);
@@ -504,10 +693,64 @@ export default function App() {
     }
   }
 
+  async function submitSearch() {
+    const q = searchQuery.trim();
+    if (!q) return;
+
+    const parsedLink = parseExternalWatchLink(q);
+    if (parsedLink) {
+      setCatalogError('');
+      setLoadingCatalog(true);
+      try {
+        const candidates: Array<'movie' | 'tv'> = parsedLink.mediaType
+          ? [parsedLink.mediaType]
+          : ['movie', 'tv'];
+        let resolved: MediaDetails | null = null;
+        for (const mediaType of candidates) {
+          const url = `https://www.vidy.st/${mediaType}/${parsedLink.tmdbId}`;
+          const res = await invoke<MediaDetails>('get_media_details', { url });
+          if (res.ok && res.id) {
+            resolved = res;
+            break;
+          }
+        }
+        if (!resolved) {
+          setCatalogError(`Could not find TMDB #${parsedLink.tmdbId} from that link.`);
+          return;
+        }
+        const card: MovieCard = {
+          id: resolved.id,
+          title: resolved.title,
+          year: resolved.year,
+          rating: resolved.rating,
+          poster: resolved.poster,
+          backdrop: resolved.backdrop,
+          overview: resolved.overview,
+          mediaType: resolved.mediaType,
+          url: resolved.url,
+        };
+        setDetailTarget({
+          season: parsedLink.season,
+          episode: parsedLink.episode,
+        });
+        setDetailMovie(card);
+        setShowSearchHero(false);
+        setSearchQuery('');
+      } catch (err) {
+        setCatalogError(String(err));
+      } finally {
+        setLoadingCatalog(false);
+      }
+      return;
+    }
+
+    loadCatalog(`search:${q}`);
+    setTab('browse');
+  }
+
   function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === 'Enter' && searchQuery.trim()) {
-      loadCatalog(`search:${searchQuery.trim()}`);
-      setTab('browse');
+      void submitSearch();
     }
   }
 
@@ -524,16 +767,9 @@ export default function App() {
     }
   }
 
-  async function handlePickLocation() {
-    try {
-      const picked = await invoke<string | null>('pick_download_location');
-      if (picked) {
-        setDownloadLocation(picked);
-        await refreshLibrary();
-      }
-    } catch (err) {
-      setCatalogError(String(err));
-    }
+  function handlePickLocation() {
+    setShowDownloadsMenu(false);
+    setSettingsOpen(true);
   }
 
   async function openSeriesModal(movie: MovieCard, season = 1) {
@@ -584,14 +820,66 @@ export default function App() {
       if (!m) return undefined;
       const mediaType = m[1].toLowerCase();
       const tmdbId = m[2];
+      const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+      const embedOrigin =
+        host && host !== 'movy.sx' && host !== '1tube.org' && host !== 'themoviedb.org'
+          ? u.origin
+          : 'https://www.vidy.st';
       const base =
         mediaType === 'tv'
-          ? `https://www.vidy.st/tv/${tmdbId}/${u.searchParams.get('season') || 1}/${u.searchParams.get('episode') || 1}`
-          : `https://www.vidy.st/movie/${tmdbId}`;
+          ? `${embedOrigin}/tv/${tmdbId}/${u.searchParams.get('season') || 1}/${u.searchParams.get('episode') || 1}`
+          : `${embedOrigin}/movie/${tmdbId}`;
       const progressParam = startSec > 5 ? `&progress=${startSec}` : '';
       return `${base}?color=e50914&autoplay=true${progressParam}`;
     } catch {
       return undefined;
+    }
+  }
+
+  async function loadDirectStream(movie: MovieCard) {
+    setSwitchingServer(true);
+    setPlayerError('');
+    setCatalogError('');
+    const requestKey = movie.id;
+    activePlayerKeyRef.current = requestKey;
+    try {
+      const res = await invoke<StreamResult>('extract_stream', { movieUrl: movie.url });
+      if (activePlayerKeyRef.current !== requestKey) return;
+      if (!res.ok || !res.streamUrl) {
+        setPlayerError(res.error || 'No video source available on server for this title.');
+        return;
+      }
+      const ref = res.referer || 'https://www.vidy.st/';
+      const ua = res.userAgent || '';
+      const proxied = `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
+        res.streamUrl
+      )}&ref=${encodeURIComponent(ref)}&ua=${encodeURIComponent(ua)}`;
+      const subs = (res.subtitles || []).map(
+        (s) =>
+          `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
+            s.url
+          )}&ref=${encodeURIComponent(s.referer || ref)}&ua=${encodeURIComponent(ua)}`
+      );
+      recordHistory({ ...movie, title: res.title || movie.title });
+      setPlayerState((prev) =>
+        prev && prev.key === requestKey
+          ? {
+              ...prev,
+              title: res.title || prev.title,
+              src: proxied,
+              isHls: res.streamType !== 'mp4',
+              subtitles: subs,
+            }
+          : prev
+      );
+    } catch (err) {
+      if (activePlayerKeyRef.current === requestKey) {
+        setPlayerError(String(err));
+      }
+    } finally {
+      if (activePlayerKeyRef.current === requestKey) {
+        setSwitchingServer(false);
+      }
     }
   }
 
@@ -600,15 +888,17 @@ export default function App() {
       return openSeriesModal(movie, 1);
     }
     setCatalogError('');
+    setPlayerError('');
+    setSwitchingServer(false);
     const savedPos = Number(localStorage.getItem(`pos:${movie.id}`) || 0);
     const vidyUrl = buildVidyEmbedUrl(movie.url, savedPos);
+    recordHistory(movie);
     if (vidyUrl) {
-      recordHistory(movie);
       setPlayerState({
         key: movie.id,
         title: movie.title,
         src: '',
-        isHls: false,
+        isHls: true,
         subtitles: [],
         vidyEmbedUrl: vidyUrl,
         useVidyEmbed: true,
@@ -616,95 +906,37 @@ export default function App() {
       });
       return;
     }
-
-    setExtractingId(movie.id);
-    setExtractingAction('play');
-    try {
-      const res = await invoke<StreamResult>('extract_stream', { movieUrl: movie.url });
-      if (!res.ok || !res.streamUrl) {
-        setCatalogError(res.error || 'Could not extract video stream');
-        return;
-      }
-
-      const ref = res.referer || 'https://www.movy.sx/';
-      const ua = res.userAgent || '';
-      const proxied = `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
-        res.streamUrl
-      )}&ref=${encodeURIComponent(ref)}&ua=${encodeURIComponent(ua)}`;
-
-      const subs = (res.subtitles || []).map(
-        (s) =>
-          `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
-            s.url
-          )}&ref=${encodeURIComponent(s.referer || ref)}&ua=${encodeURIComponent(ua)}`
-      );
-
-      recordHistory({ ...movie, title: res.title || movie.title });
-      setPlayerState({
-        key: movie.id,
-        title: res.title || movie.title,
-        src: proxied,
-        isHls: res.streamType !== 'mp4',
-        subtitles: subs,
-        movie,
-      });
-    } catch (err) {
-      setCatalogError(String(err));
-    } finally {
-      setExtractingId(null);
-      setExtractingAction(null);
-    }
+    setPlayerState({
+      key: movie.id,
+      title: movie.title,
+      src: '',
+      isHls: true,
+      subtitles: [],
+      vidyEmbedUrl: undefined,
+      useVidyEmbed: false,
+      movie,
+    });
+    await loadDirectStream(movie);
   }
 
   async function handleSwitchServer() {
     if (!playerState) return;
     if (!playerState.useVidyEmbed) {
       if (playerState.vidyEmbedUrl) {
+        setPlayerError('');
+        setSwitchingServer(false);
         setPlayerState((prev) => (prev ? { ...prev, useVidyEmbed: true } : prev));
       }
       return;
     }
     if (playerState.src) {
+      setPlayerError('');
       setPlayerState((prev) => (prev ? { ...prev, useVidyEmbed: false } : prev));
       return;
     }
     if (!playerState.movie) return;
-    setSwitchingServer(true);
-    setCatalogError('');
-    try {
-      const res = await invoke<StreamResult>('extract_stream', { movieUrl: playerState.movie.url });
-      if (!res.ok || !res.streamUrl) {
-        setCatalogError(res.error || 'Could not extract Movy stream');
-        return;
-      }
-      const ref = res.referer || 'https://www.movy.sx/';
-      const ua = res.userAgent || '';
-      const proxied = `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
-        res.streamUrl
-      )}&ref=${encodeURIComponent(ref)}&ua=${encodeURIComponent(ua)}`;
-      const subs = (res.subtitles || []).map(
-        (s) =>
-          `http://127.0.0.1:${proxyPort}/proxy?url=${encodeURIComponent(
-            s.url
-          )}&ref=${encodeURIComponent(s.referer || ref)}&ua=${encodeURIComponent(ua)}`
-      );
-      setPlayerState((prev) =>
-        prev
-          ? {
-              ...prev,
-              title: res.title || prev.title,
-              src: proxied,
-              isHls: res.streamType !== 'mp4',
-              subtitles: subs,
-              useVidyEmbed: false,
-            }
-          : prev
-      );
-    } catch (err) {
-      setCatalogError(String(err));
-    } finally {
-      setSwitchingServer(false);
-    }
+    setPlayerState((prev) => (prev ? { ...prev, useVidyEmbed: false } : prev));
+    await loadDirectStream(playerState.movie);
   }
 
   async function runQueuedDownload(movie: MovieCard) {
@@ -734,7 +966,7 @@ export default function App() {
         return;
       }
 
-      const ref = res.referer || 'https://www.movy.sx/';
+      const ref = res.referer || 'https://www.vidy.st/';
       const ua = res.userAgent || '';
       const dlTitle = movie.url.includes('/tv/') ? movie.title : res.title || movie.title;
       const folderName = movie.url.includes('/tv/')
@@ -784,6 +1016,7 @@ export default function App() {
       ...prev,
       [movie.id]: { title: movie.title, poster: movie.poster },
     }));
+    downloadMoviesRef.current[movie.id] = movie;
     if (!playerState) setShowDownloadsMenu(true);
     setProgressMap((prev) => ({
       ...prev,
@@ -888,7 +1121,7 @@ export default function App() {
 
   const baseMovies = isWebSearch
     ? movies
-    : movies.filter((m) => m.title.toLowerCase().includes(searchQuery.toLowerCase()));
+    : movies.filter((m) => fuzzyMatch(searchQuery, m.title));
 
   const filteredMovies =
     sortBy === 'default'
@@ -899,18 +1132,13 @@ export default function App() {
           return a.title.localeCompare(b.title);
         });
 
-  const filteredWatchlist = watchlist.filter((m) =>
-    m.title.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredWatchlist = watchlist.filter((m) => fuzzyMatch(searchQuery, m.title));
 
-  const filteredHistory = watchHistory.filter((m) =>
-    m.title.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredHistory = watchHistory.filter((m) => fuzzyMatch(searchQuery, m.title));
 
   const filteredDownloads = downloads.filter(
     (d) =>
-      d.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (d.folder || '').toLowerCase().includes(searchQuery.toLowerCase())
+      fuzzyMatch(searchQuery, d.title) || fuzzyMatch(searchQuery, d.folder || '')
   );
 
   const offlineGroups: OfflineGroup[] = (() => {
@@ -949,31 +1177,79 @@ export default function App() {
     return Array.from(map.values());
   })();
 
+  const recSeed = watchHistory[0] || watchlist[0] || null;
+  useEffect(() => {
+    if (!recSeed) {
+      setRecommended(null);
+      lastRecSeedRef.current = '';
+      return;
+    }
+    const baseMatch = recSeed.url.match(/\/(movie|tv)\/(\d+)/i);
+    if (!baseMatch) return;
+    const mediaType = baseMatch[1].toLowerCase();
+    const tmdbId = baseMatch[2];
+    const seedKey = `${mediaType}-${tmdbId}`;
+    if (lastRecSeedRef.current === seedKey) return;
+    lastRecSeedRef.current = seedKey;
+    const seedTitle = recSeed.title.replace(/\s+S\d+E\d+.*$/i, '').trim();
+    let alive = true;
+    invoke<{ ok: boolean; movies: MovieCard[] }>('fetch_recommendations', {
+      mediaType,
+      tmdbId,
+    })
+      .then((res) => {
+        if (alive && res.ok && res.movies?.length > 0) {
+          setRecommended({ seedTitle, items: res.movies });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [recSeed?.url, recSeed?.title]);
+
   const activeOfflineGroup = offlineGroupModal
     ? offlineGroups.find((g) => g.name === offlineGroupModal) || null
     : null;
 
+  const overlayTopbar = tab === 'browse' && homeMode && !scrolled && !showSearchHero;
+
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-title">CineSave</span>
+      <header
+        className={`topbar ${overlayTopbar ? 'topbar-overlay' : ''}`}
+        data-tauri-drag-region
+      >
+        <div
+          className="brand"
+          onClick={() => {
+            setTab('browse');
+            setShowSearchHero(false);
+            setSearchQuery('');
+            loadHomeFeed();
+          }}
+        >
+          <img src="/logo.png" alt="Film Download" className="brand-logo" />
+          <span className="brand-title">
+            <span className="brand-film">Film</span>
+            <span className="brand-dl"> Download</span>
+          </span>
         </div>
 
         <nav className="nav-links">
           <button
-            className={`nav-link ${tab === 'browse' && browseUrl === PRESET_SOURCES[0].url && !showSearchHero ? 'active' : ''}`}
+            className={`nav-link ${tab === 'browse' && homeMode && !showSearchHero ? 'active' : ''}`}
             onClick={() => {
               setTab('browse');
               setShowSearchHero(false);
               setSearchQuery('');
-              loadCatalog(PRESET_SOURCES[0].url);
+              loadHomeFeed();
             }}
           >
             <span>Home</span>
           </button>
           <button
-            className={`nav-link ${tab === 'browse' && browseUrl === PRESET_SOURCES[1].url && !showSearchHero ? 'active' : ''}`}
+            className={`nav-link ${tab === 'browse' && !homeMode && browseUrl === PRESET_SOURCES[1].url && !showSearchHero ? 'active' : ''}`}
             onClick={() => {
               setTab('browse');
               setShowSearchHero(false);
@@ -984,12 +1260,12 @@ export default function App() {
             <span>Series</span>
           </button>
           <button
-            className={`nav-link ${showSearchHero || (tab === 'browse' && browseUrl !== PRESET_SOURCES[0].url && browseUrl !== PRESET_SOURCES[1].url) ? 'active' : ''}`}
+            className={`nav-link ${showSearchHero || (tab === 'browse' && !homeMode && browseUrl !== PRESET_SOURCES[1].url) ? 'active' : ''}`}
             onClick={() => {
               setTab('browse');
               setShowSearchHero(true);
-              if (browseUrl === PRESET_SOURCES[0].url || browseUrl === PRESET_SOURCES[1].url) {
-                loadCatalog(PRESET_SOURCES[2].url);
+              if (homeMode || browseUrl === PRESET_SOURCES[1].url) {
+                loadCatalog(PRESET_SOURCES[0].url);
               }
             }}
           >
@@ -1041,6 +1317,13 @@ export default function App() {
           >
             <Search size={16} />
           </button>
+          <button
+            className={`icon-top-btn ${settingsOpen ? 'active' : ''}`}
+            onClick={() => setSettingsOpen(true)}
+            title="Download Folder Settings"
+          >
+            <Settings size={16} />
+          </button>
           <div className="dl-menu-anchor" ref={dlAnchorRef}>
             <button
               className={`dl-top-btn ${activeCount > 0 ? 'busy' : ''} ${showDownloadsMenu ? 'active' : ''}`}
@@ -1066,19 +1349,21 @@ export default function App() {
                 <div className="dl-popover-head">
                   <span>Downloads ({activeCount})</span>
                   <div className="dl-head-btns">
-                    <label className="dl-limit-wrap" title="Max simultaneous downloads">
-                      <span>Max:</span>
-                      <select
-                        value={maxConcurrent}
-                        onChange={(e) => setMaxConcurrent(Number(e.target.value))}
-                        className="dl-limit-select"
-                      >
-                        <option value={1}>1</option>
-                        <option value={2}>2</option>
-                        <option value={3}>3</option>
-                        <option value={5}>5</option>
-                      </select>
-                    </label>
+                    <div className="dl-limit-wrap" title="Max simultaneous downloads">
+                      <span>Max</span>
+                      <div className="dl-seg">
+                        {[1, 2, 3].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            className={`dl-seg-btn ${maxConcurrent === n ? 'active' : ''}`}
+                            onClick={() => setMaxConcurrent(n)}
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     {activeCount > 1 && (
                       <button
                         className="dl-clear-btn"
@@ -1117,6 +1402,9 @@ export default function App() {
                 </div>
                 {activeDownloadsList.length === 0 ? (
                   <div className="dl-popover-empty">
+                    <div className="dl-empty-icon">
+                      <Download size={18} />
+                    </div>
                     <span>No active downloads</span>
                     {downloads.length > 0 && (
                       <button
@@ -1127,7 +1415,8 @@ export default function App() {
                           refreshLibrary();
                         }}
                       >
-                        {downloads.length} saved offline ({formatBytes(totalOfflineBytes)})
+                        <FolderOpen size={13} />
+                        <span>{downloads.length} saved offline ({formatBytes(totalOfflineBytes)})</span>
                       </button>
                     )}
                   </div>
@@ -1173,7 +1462,10 @@ export default function App() {
                               <div className="dl-item-sub">
                                 {[
                                   pct > 0 ? `${pct}%` : null,
-                                  p.time_str ? p.time_str.split('.')[0] : null,
+                                  dlStats[p.id]?.speedBps
+                                    ? `${(dlStats[p.id].speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+                                    : null,
+                                  dlStats[p.id]?.etaSec ? formatEta(dlStats[p.id].etaSec) : null,
                                   sizeLabel || null,
                                 ]
                                   .filter(Boolean)
@@ -1195,8 +1487,28 @@ export default function App() {
                             </div>
                           )}
                           {p.status === 'error' && (
-                            <div className="dl-item-sub err-text" title={p.detail}>
-                              {p.detail || 'Download failed'}
+                            <div className="dl-done-row">
+                              <div className="dl-item-sub err-text" title={p.detail}>
+                                {p.detail || 'Download failed'}
+                              </div>
+                              {downloadMoviesRef.current[p.id] && (
+                                <button
+                                  className="dl-open-btn"
+                                  onClick={() => {
+                                    const m = downloadMoviesRef.current[p.id];
+                                    setProgressMap((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.id];
+                                      return next;
+                                    });
+                                    handleDownload(m, true);
+                                  }}
+                                  title="Retry download"
+                                >
+                                  <RotateCw size={12} />
+                                  <span>Retry</span>
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1205,9 +1517,13 @@ export default function App() {
                   </div>
                 )}
                 <div className="dl-popover-foot">
-                  <button className="dl-foot-btn" onClick={handlePickLocation}>
+                  <button
+                    className="dl-foot-btn"
+                    onClick={handlePickLocation}
+                    title={downloadLocation || 'Change download folder'}
+                  >
                     <FolderCog size={13} />
-                    <span>{downloadLocation ? downloadLocation.split('\\').slice(-1)[0] : 'Browse Location'}</span>
+                    <span>Save Path</span>
                   </button>
                   <button
                     className="dl-foot-btn"
@@ -1237,11 +1553,38 @@ export default function App() {
                     <span>{updateNote || `v${appVersion}`}</span>
                   </button>
                   <button className="dl-foot-btn" onClick={handleOpenFolder}>
-                    Open Folder
+                    <FolderOpen size={13} />
+                    <span>Open Folder</span>
                   </button>
                 </div>
               </div>
             )}
+          </div>
+          <div className="win-controls">
+            <button
+              className="win-btn"
+              onClick={() => getCurrentWindow().minimize().catch(() => {})}
+              title="Minimize"
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              className="win-btn"
+              onClick={() => {
+                const win = getCurrentWindow();
+                win.toggleMaximize().then(() => win.isMaximized().then(setIsMaximized)).catch(() => {});
+              }}
+              title={isMaximized ? 'Restore' : 'Maximize'}
+            >
+              {isMaximized ? <Copy size={11} /> : <Square size={11} />}
+            </button>
+            <button
+              className="win-btn win-close"
+              onClick={() => getCurrentWindow().close().catch(() => {})}
+              title="Close"
+            >
+              <X size={15} />
+            </button>
           </div>
         </div>
       </header>
@@ -1269,7 +1612,7 @@ export default function App() {
                 ? 'Filter watch history...'
                 : tab === 'watchlist'
                 ? 'Filter watchlist...'
-                : 'Search for movies, documentaries, series...'
+                : 'Search titles or paste 1tube.org/watch/... link'
             }
           />
           {!searchQuery && <kbd className="search-kbd">/</kbd>}
@@ -1278,32 +1621,46 @@ export default function App() {
               <X size={15} />
             </button>
           )}
-          <button
-            className="btn-search-white"
-            onClick={() => {
-              if (searchQuery.trim()) {
-                loadCatalog(`search:${searchQuery.trim()}`);
-                setTab('browse');
-              }
-            }}
-          >
+          <button className="btn-search-white" onClick={() => void submitSearch()}>
             Search
           </button>
         </div>
 
         {tab === 'browse' && (
-          <div className="genre-chips">
-            {PRESET_SOURCES.map((src) => (
-              <button
-                key={src.url}
-                className={`chip ${browseUrl === src.url ? 'active' : ''}`}
-                onClick={() => loadCatalog(src.url)}
-                disabled={loadingCatalog}
-              >
-                {src.label}
-              </button>
-            ))}
-          </div>
+          <>
+            <div className="genre-chips">
+              {PRESET_SOURCES.map((src) => (
+                <button
+                  key={src.url}
+                  className={`chip ${browseUrl === src.url || browseUrl === withLangParam(src.url, selectedLang) ? 'active' : ''}`}
+                  onClick={() => {
+                    const nextUrl = src.label === 'Anime' ? src.url : withLangParam(src.url, selectedLang);
+                    if (src.label === 'Anime') setSelectedLang('ja');
+                    loadCatalog(nextUrl);
+                  }}
+                  disabled={loadingCatalog}
+                >
+                  {src.label}
+                </button>
+              ))}
+            </div>
+            <div className="lang-chips">
+              {LANG_FILTERS.map((lf) => (
+                <button
+                  key={lf.code || 'all'}
+                  className={`lang-chip ${selectedLang === lf.code ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedLang(lf.code);
+                    const base = browseUrl.startsWith('search:') ? PRESET_SOURCES[0].url : browseUrl;
+                    loadCatalog(withLangParam(base, lf.code));
+                  }}
+                  disabled={loadingCatalog}
+                >
+                  {lf.label}
+                </button>
+              ))}
+            </div>
+          </>
         )}
       </section>
       )}
@@ -1354,24 +1711,20 @@ export default function App() {
         </div>
       )}
 
-      {extractingId && extractingAction === 'play' && extractingId.includes('-s') && (
-        <div className="info-banner">
-          <Loader2 className="spin" size={16} />
-          <span>Loading episode stream...</span>
-        </div>
-      )}
-
       {catalogError && (
         <div className="error-banner">
           <AlertCircle size={16} />
           <span>{catalogError}</span>
-          {tab === 'browse' && (
+          {tab === 'browse' &&
+            !catalogError.toLowerCase().includes('no video source') &&
+            !catalogError.toLowerCase().includes('playback error') && (
             <button
               className="chip"
               style={{ marginLeft: 'auto', padding: '3px 10px', fontSize: '0.75rem' }}
               onClick={() => {
                 setCatalogError('');
-                loadCatalog(browseUrl);
+                if (homeMode) loadHomeFeed();
+                else loadCatalog(browseUrl);
               }}
             >
               Retry
@@ -1386,9 +1739,297 @@ export default function App() {
         </div>
       )}
 
-      <main className="content">
+      <main className={`content ${tab === 'browse' && homeMode ? 'content-home' : ''}`}>
         {tab === 'browse' ? (
-          loadingCatalog ? (
+          homeMode ? (
+            loadingHome ? (
+              <div className="home-loading-wrap">
+                <div className="hero-skeleton" />
+                <div className="home-rows-wrap">
+                  <div className="section-head">
+                    <h3>Loading Trending...</h3>
+                    <span>Fetching featured titles</span>
+                  </div>
+                  <div className="hrow-scroll">
+                    {Array.from({ length: 8 }).map((_, idx) => (
+                      <div key={idx} className="skeleton-card hrow-card" />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <HeroCarousel
+                  items={homeFeatured}
+                  watchlistIds={watchlistIds}
+                  externalPaused={Boolean(detailMovie || settingsOpen || playerState)}
+                  onPlay={(m) =>
+                    m.mediaType === 'tv' || m.url.includes('/tv/')
+                      ? setDetailMovie(m)
+                      : handlePlayOnline(m)
+                  }
+                  onToggleWatchlist={toggleWatchlist}
+                  onOpenDetails={(m) => setDetailMovie(m)}
+                />
+                <div className="home-rows-wrap">
+                  {watchHistory.length > 0 && (
+                    <section className="home-row-section">
+                      <div className="section-head home-row-head">
+                        <h3 className="home-row-title">
+                          <span className="heading-bar" />
+                          <span>Continue Watching</span>
+                        </h3>
+                        <button
+                          className="home-see-all"
+                          onClick={() => {
+                            setTab('history');
+                            setShowSearchHero(false);
+                          }}
+                        >
+                          <span>See All</span>
+                          <ChevronRight size={14} />
+                        </button>
+                      </div>
+                      <div className="hrow-scroll">
+                        {watchHistory.slice(0, 12).map((item) => {
+                          const pct =
+                            item.progressSec && item.durationSec && item.durationSec > 0
+                              ? Math.min(100, Math.round((item.progressSec / item.durationSec) * 100))
+                              : 0;
+                          return (
+                            <div
+                              key={`cw-${item.id}`}
+                              className="card hrow-card"
+                              onClick={() => handlePlayOnline(item, item.id.includes('-s'))}
+                            >
+                              <img src={item.poster} alt={item.title} loading="lazy" />
+                              <div className="card-grad" />
+                              <div className="poster-hover">
+                                <div className="play-circle">
+                                  <Play size={22} fill="currentColor" />
+                                </div>
+                              </div>
+                              {item.rating && (
+                                <span className="badge">
+                                  <Star size={11} fill="currentColor" />
+                                  {item.rating}
+                                </span>
+                              )}
+                              <div className="card-overlay-bottom">
+                                <div className="card-overlay-row">
+                                  <div className="card-overlay-text">
+                                    <h4 title={item.title}>{item.title}</h4>
+                                    <span className="meta">
+                                      {pct > 0 ? `${pct}% watched` : 'Resume'}
+                                    </span>
+                                  </div>
+                                </div>
+                                {pct > 0 && (
+                                  <div className="prog-bar-bg">
+                                    <div
+                                      className="prog-bar-fill"
+                                      style={{ width: `${Math.max(5, pct)}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                  {recommended && recommended.items.length > 0 && (
+                    <section className="home-row-section">
+                      <div className="section-head home-row-head">
+                        <h3 className="home-row-title">
+                          <span className="heading-idx">★</span>
+                          <span>Because You Watched {recommended.seedTitle}</span>
+                        </h3>
+                      </div>
+                      <div className="hrow-scroll">
+                        {recommended.items.map((movie) => {
+                          const offlineItem = offlineMap.get(movie.id);
+                          const inWatchlist = watchlistIds.has(movie.id);
+                          return (
+                            <div
+                              key={`rec-${movie.id}`}
+                              className="card hrow-card"
+                              onClick={() =>
+                                offlineItem
+                                  ? handlePlayOffline(offlineItem)
+                                  : setDetailMovie(movie)
+                              }
+                            >
+                              <img src={movie.poster} alt={movie.title} loading="lazy" />
+                              <div className="card-grad" />
+                              <div className="poster-hover">
+                                <div className="play-circle">
+                                  <Play size={22} fill="currentColor" />
+                                </div>
+                              </div>
+                              {offlineItem && <span className="offline-tag">Offline</span>}
+                              {movie.rating && (
+                                <span className="badge">
+                                  <Star size={11} fill="currentColor" />
+                                  {movie.rating}
+                                </span>
+                              )}
+                              <div className="card-overlay-bottom">
+                                <div className="card-overlay-row">
+                                  <div className="card-overlay-text">
+                                    <h4 title={movie.title}>{movie.title}</h4>
+                                    <span className="meta">
+                                      {movie.year || (movie.mediaType === 'tv' ? 'Series' : 'Movie')}
+                                    </span>
+                                  </div>
+                                  <div className="card-mini-actions">
+                                    <button
+                                      className={`mini-bm ${inWatchlist ? 'saved' : ''}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        toggleWatchlist(movie);
+                                      }}
+                                      title={
+                                        inWatchlist ? 'Remove from Watchlist' : 'Add to Watchlist'
+                                      }
+                                    >
+                                      <Bookmark
+                                        size={13}
+                                        fill={inWatchlist ? 'currentColor' : 'none'}
+                                      />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                  {homeRows.map((row, rowIdx) => (
+                    <section key={row.id} className="home-row-section">
+                      <div className="section-head home-row-head">
+                        <h3 className="home-row-title">
+                          <span className="heading-idx">
+                            [{String(rowIdx + 1).padStart(2, '0')}]
+                          </span>
+                          <span>{row.title}</span>
+                        </h3>
+                        {row.moreUrl && (
+                          <button
+                            className="home-see-all"
+                            onClick={() => {
+                              setShowSearchHero(false);
+                              loadCatalog(row.moreUrl);
+                            }}
+                          >
+                            <span>See All</span>
+                            <ChevronRight size={14} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="hrow-scroll">
+                        {row.items.map((movie) => {
+                          const prog = progressMap[movie.id];
+                          const offlineItem = offlineMap.get(movie.id);
+                          const inWatchlist = watchlistIds.has(movie.id);
+                          const isBusy = false;
+                          return (
+                            <div
+                              key={`${row.id}-${movie.id}`}
+                              className="card hrow-card"
+                              onClick={() =>
+                                offlineItem
+                                  ? handlePlayOffline(offlineItem)
+                                  : setDetailMovie(movie)
+                              }
+                            >
+                              <img src={movie.poster} alt={movie.title} loading="lazy" />
+                              <div className="card-grad" />
+                              <div className="poster-hover">
+                                <div className="play-circle">
+                                  {isBusy ? (
+                                    <Loader2 className="spin" size={22} />
+                                  ) : (
+                                    <Play size={22} fill="currentColor" />
+                                  )}
+                                </div>
+                              </div>
+                              {offlineItem && <span className="offline-tag">Offline</span>}
+                              {movie.rating && (
+                                <span className="badge">
+                                  <Star size={11} fill="currentColor" />
+                                  {movie.rating}
+                                </span>
+                              )}
+                              <div className="card-overlay-bottom">
+                                <div className="card-overlay-row">
+                                  <div className="card-overlay-text">
+                                    <h4 title={movie.title}>{movie.title}</h4>
+                                    <span className="meta">
+                                      {movie.year || (movie.mediaType === 'tv' ? 'Series' : 'Movie')}
+                                    </span>
+                                  </div>
+                                  <div className="card-mini-actions">
+                                    <button
+                                      className={`mini-bm ${inWatchlist ? 'saved' : ''}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        toggleWatchlist(movie);
+                                      }}
+                                      title={
+                                        inWatchlist ? 'Remove from Watchlist' : 'Add to Watchlist'
+                                      }
+                                    >
+                                      <Bookmark
+                                        size={13}
+                                        fill={inWatchlist ? 'currentColor' : 'none'}
+                                      />
+                                    </button>
+                                    <button
+                                      className="mini-dl"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (!offlineItem) {
+                                          if (movie.mediaType === 'tv' || movie.url.includes('/tv/')) {
+                                            setDetailMovie(movie);
+                                          } else {
+                                            handleDownload(movie);
+                                          }
+                                        }
+                                      }}
+                                      disabled={
+                                        isBusy ||
+                                        prog?.status === 'downloading' ||
+                                        Boolean(offlineItem)
+                                      }
+                                      title={offlineItem ? 'Already saved offline' : 'Save Offline'}
+                                    >
+                                      {prog?.status === 'downloading' ? (
+                                        <Loader2 className="spin" size={14} />
+                                      ) : prog?.status === 'completed' || offlineItem ? (
+                                        <CheckCircle2 size={14} className="ok-icon" />
+                                      ) : (
+                                        <Download size={14} />
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              </>
+            )
+          ) : loadingCatalog ? (
             <>
               <div className="section-head">
                 <h3>Loading Collection...</h3>
@@ -1423,7 +2064,7 @@ export default function App() {
               <div className="grid">
                 {filteredMovies.map((movie) => {
                   const prog = progressMap[movie.id];
-                  const isBusy = extractingId === movie.id;
+                  const isBusy = false;
                   const offlineItem = offlineMap.get(movie.id);
                   const inWatchlist = watchlistIds.has(movie.id);
                   const hist = historyMap.get(movie.id);
@@ -1438,7 +2079,7 @@ export default function App() {
                       onClick={() =>
                         offlineItem
                           ? handlePlayOffline(offlineItem)
-                          : !isBusy && handlePlayOnline(movie)
+                          : setDetailMovie(movie)
                       }
                     >
                       <img src={movie.poster} alt={movie.title} loading="lazy" />
@@ -1576,7 +2217,7 @@ export default function App() {
                     item.progressSec && item.durationSec && item.durationSec > 0
                       ? Math.min(100, Math.round((item.progressSec / item.durationSec) * 100))
                       : 0;
-                  const isBusy = extractingId === item.id;
+                  const isBusy = false;
                   return (
                     <div
                       key={item.id}
@@ -1639,7 +2280,7 @@ export default function App() {
             ) : (
               <div className="grid">
                 {filteredWatchlist.map((movie) => {
-                  const isBusy = extractingId === movie.id;
+                  const isBusy = false;
                   const offlineItem = offlineMap.get(movie.id);
                   return (
                     <div
@@ -1648,7 +2289,7 @@ export default function App() {
                       onClick={() =>
                         offlineItem
                           ? handlePlayOffline(offlineItem)
-                          : !isBusy && handlePlayOnline(movie)
+                          : setDetailMovie(movie)
                       }
                     >
                       <img src={movie.poster} alt={movie.title} loading="lazy" />
@@ -1761,7 +2402,7 @@ export default function App() {
                       <img src={group.poster} alt={group.name} />
                     ) : (
                       <div className="poster-placeholder">
-                        <img src="/logo.png" alt="CineSave" className="placeholder-logo" />
+                        <img src="/logo.png" alt="Film Download" className="placeholder-logo" />
                       </div>
                     )}
                     <div className="card-grad" />
@@ -1882,7 +2523,7 @@ export default function App() {
                     title: `${seriesModal.movie.title} S${seriesModal.season}E${ep.episode} - ${ep.title}`,
                     url: epUrl,
                   };
-                  const isBusy = extractingId === epId;
+                  const isBusy = false;
                   const isSaved = offlineMap.has(epId);
                   return (
                     <div key={epId} className="ep-row">
@@ -1975,182 +2616,110 @@ export default function App() {
         </div>
       )}
 
+      {detailMovie && (
+        <DetailModal
+          movie={detailMovie}
+          initialSeason={detailTarget.season}
+          initialEpisode={detailTarget.episode}
+          inWatchlist={watchlistIds.has(detailMovie.id)}
+          isOffline={offlineMap.has(detailMovie.id)}
+          offlineMap={offlineMap}
+          progressMap={progressMap}
+          onClose={() => {
+            setDetailMovie(null);
+            setDetailTarget({});
+          }}
+          onPlay={(m, skip) => handlePlayOnline(m, skip)}
+          onDownload={(m, skip) => handleDownload(m, skip)}
+          onToggleWatchlist={toggleWatchlist}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          currentPath={downloadLocation}
+          offlineCount={downloads.length}
+          offlineBytes={totalOfflineBytes}
+          apiStatus={apiStatus}
+          maxConcurrent={maxConcurrent}
+          playbackRate={playbackRate}
+          appVersion={appVersion}
+          checkingUpdate={checkingUpdate}
+          updateNote={updateNote}
+          onChangeMaxConcurrent={setMaxConcurrent}
+          onChangePlaybackRate={setPlaybackRate}
+          onCheckUpdate={async () => {
+            setCheckingUpdate(true);
+            setUpdateNote('');
+            try {
+              const u = await check();
+              if (u) {
+                setPendingUpdate(u);
+                setSettingsOpen(false);
+              } else {
+                setUpdateNote('Up to date');
+                setTimeout(() => setUpdateNote(''), 2500);
+              }
+            } catch {
+              setUpdateNote('Check failed');
+              setTimeout(() => setUpdateNote(''), 2500);
+            } finally {
+              setCheckingUpdate(false);
+            }
+          }}
+          onClose={() => setSettingsOpen(false)}
+          onSaved={(newPath) => {
+            setDownloadLocation(newPath);
+            refreshLibrary();
+          }}
+          onOpenFolder={handleOpenFolder}
+        />
+      )}
+
       {playerState && (
-        <div className="player-modal">
-          <div className="player-box">
-            <div className="player-header">
-              <h2>{playerState.title}</h2>
-              <div className="series-head-actions">
-                {playerState.movie && (() => {
-                  const m = playerState.movie;
-                  const isOffline = offlineMap.has(m.id);
-                  const prog = progressMap[m.id];
-                  const isBusy = prog?.status === 'downloading' || prog?.status === 'queued';
-                  const pct = prog?.percent ? Math.round(prog.percent) : 0;
-                  return (
-                    <button
-                      className="chip"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                      disabled={isOffline || isBusy}
-                      onClick={() => handleDownload(m, true)}
-                      title={isOffline ? 'Already saved offline' : 'Download for offline'}
-                    >
-                      {isBusy ? (
-                        <Loader2 className="spin" size={14} />
-                      ) : isOffline || prog?.status === 'completed' ? (
-                        <CheckCircle2 size={14} className="ok-icon" />
-                      ) : (
-                        <Download size={14} />
-                      )}
-                      <span>
-                        {isOffline || prog?.status === 'completed'
-                          ? 'Saved'
-                          : prog?.status === 'downloading'
-                          ? pct > 0
-                            ? `${pct}%`
-                            : 'Downloading...'
-                          : prog?.status === 'queued'
-                          ? 'Queued'
-                          : 'Download'}
-                      </span>
-                    </button>
-                  );
-                })()}
-                {playerState.vidyEmbedUrl && (
-                  <button
-                    className={`chip ${playerState.useVidyEmbed ? 'active' : ''}`}
-                    disabled={switchingServer}
-                    onClick={handleSwitchServer}
-                    title="Switch stream server"
-                  >
-                    {switchingServer
-                      ? 'Loading Movy...'
-                      : playerState.useVidyEmbed
-                      ? 'Server: Vidy.st'
-                      : 'Server: Movy'}
-                  </button>
-                )}
-                {!playerState.useVidyEmbed && (
-                  <>
-                    <button
-                      className="chip"
-                      onClick={() => {
-                        const speeds = [1, 1.25, 1.5, 2];
-                        const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
-                        setPlaybackRate(next);
-                      }}
-                      title="Playback speed"
-                    >
-                      {playbackRate}x
-                    </button>
-                    <button
-                      className="chip"
-                      onClick={() => {
-                        const v = videoRef.current;
-                        if (!v) return;
-                        if (document.pictureInPictureElement) {
-                          document.exitPictureInPicture().catch(() => {});
-                        } else if (v.requestPictureInPicture) {
-                          v.requestPictureInPicture().catch(() => {});
-                        }
-                      }}
-                      title="Picture in Picture"
-                    >
-                      <PictureInPicture2 size={14} />
-                    </button>
-                  </>
-                )}
-                {playerState.playlist &&
-                  playerState.playlistIndex !== undefined &&
-                  playerState.playlistIndex + 1 < playerState.playlist.length && (
-                    <button
-                      className="btn-accent"
-                      onClick={() => {
-                        const nextIdx = playerState.playlistIndex! + 1;
-                        handlePlayOffline(
-                          playerState.playlist![nextIdx],
-                          playerState.playlist,
-                          nextIdx
-                        );
-                      }}
-                    >
-                      <SkipForward size={14} />
-                      <span>Next Episode</span>
-                    </button>
-                  )}
-                <button
-                  className="btn-close"
-                  onClick={() => {
-                    setSwitchingServer(false);
-                    setPlayerState(null);
-                  }}
-                >
-                  <X size={20} />
-                </button>
-              </div>
-            </div>
-            {playerState.useVidyEmbed && playerState.vidyEmbedUrl ? (
-              <iframe
-                src={playerState.vidyEmbedUrl}
-                className="video-el"
-                style={{ border: 'none' }}
-                allow="encrypted-media; autoplay *; fullscreen *"
-                allowFullScreen
-                title={playerState.title}
-              />
-            ) : (
-            <video
-              ref={videoRef}
-              controls
-              playsInline
-              crossOrigin="anonymous"
-              className="video-el"
-              onEnded={() => {
-                if (
-                  playerState.playlist &&
-                  playerState.playlistIndex !== undefined &&
-                  playerState.playlistIndex + 1 < playerState.playlist.length
-                ) {
-                  const nextIdx = playerState.playlistIndex + 1;
-                  handlePlayOffline(
-                    playerState.playlist[nextIdx],
-                    playerState.playlist,
-                    nextIdx
-                  );
-                }
-              }}
-              onTimeUpdate={(e) => {
-                const now = Date.now();
-                if (now - lastSavedRef.current > 3000) {
-                  lastSavedRef.current = now;
-                  const cur = Math.floor(e.currentTarget.currentTime);
-                  const dur = Math.floor(e.currentTarget.duration || 0);
-                  localStorage.setItem(`pos:${playerState.key}`, String(cur));
-                  setWatchHistory((prev) =>
-                    prev.map((h) =>
-                      h.id === playerState.key ? { ...h, progressSec: cur, durationSec: dur } : h
-                    )
-                  );
-                }
-              }}
-              onError={(e) => {
-                const err = e.currentTarget.error;
-                setCatalogError(`Video playback error: ${err?.message || 'Code ' + err?.code}`);
-              }}
-            >
-              {playerState.subtitles.map((subUrl, i) => (
-                <track
-                  key={subUrl}
-                  kind="subtitles"
-                  src={subUrl}
-                  label={`Subtitle ${i + 1}`}
-                  default={i === 0}
-                />
-              ))}
-            </video>
-            )}
-          </div>
-        </div>
+        <VideoPlayer
+          playerState={playerState}
+          videoRef={videoRef}
+          playbackRate={playbackRate}
+          switchingServer={switchingServer}
+          playerError={playerError}
+          isOffline={Boolean(playerState.movie && offlineMap.has(playerState.movie.id))}
+          downloadProgress={playerState.movie ? progressMap[playerState.movie.id] : undefined}
+          onBack={() => {
+            setSwitchingServer(false);
+            setPlayerError('');
+            setPlayerState(null);
+          }}
+          onDownload={(m) => handleDownload(m, true)}
+          onSwitchServer={handleSwitchServer}
+          onRetryDirect={() => {
+            if (playerState.movie) void loadDirectStream(playerState.movie);
+          }}
+          onClearError={() => setPlayerError('')}
+          onCycleSpeed={() => {
+            const speeds = [1, 1.25, 1.5, 2];
+            setPlaybackRate(speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length]);
+          }}
+          onPlayNext={() => {
+            if (
+              playerState.playlist &&
+              playerState.playlistIndex !== undefined &&
+              playerState.playlistIndex + 1 < playerState.playlist.length
+            ) {
+              const nextIdx = playerState.playlistIndex + 1;
+              handlePlayOffline(playerState.playlist[nextIdx], playerState.playlist, nextIdx);
+            }
+          }}
+          onProgress={(cur, dur) => {
+            localStorage.setItem(`pos:${playerState.key}`, String(cur));
+            setWatchHistory((prev) =>
+              prev.map((h) =>
+                h.id === playerState.key ? { ...h, progressSec: cur, durationSec: dur } : h
+              )
+            );
+          }}
+          onError={(msg) => setPlayerError(msg)}
+        />
       )}
       {showScrollTop && !playerState && (
         <button

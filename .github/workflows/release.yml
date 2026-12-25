@@ -1,4 +1,4 @@
-name: Release Documentary Film
+name: Release Film Download
 
 on:
   push:
@@ -51,8 +51,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'Documentary Film ${{ github.ref_name }}'
-          releaseBody: 'Automated release of Documentary Film ${{ github.ref_name }}'
+          releaseName: 'Film Download ${{ github.ref_name }}'
+          releaseBody: 'Automated release of Film Download ${{ github.ref_name }}'
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

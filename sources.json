@@ -1,0 +1,5 @@
+{
+  "tmdbApiBase": "https://db.wecollege.net/3",
+  "embedBase": "https://www.vidy.st",
+  "imageProxy": "https://wsrv.nl/?url=https://image.tmdb.org/t/p/"
+}

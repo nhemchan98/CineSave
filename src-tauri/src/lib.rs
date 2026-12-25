@@ -109,10 +109,14 @@ fn get_downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .download_dir()
         .or_else(|_| app.path().app_local_data_dir())
         .map_err(|e| e.to_string())?;
-    let dir = base.join("CineSave");
-    let legacy_dir = base.join("DocumentaryFilm");
-    if !dir.exists() && legacy_dir.exists() {
-        let _ = fs::rename(&legacy_dir, &dir);
+    let dir = base.join("Film Download");
+    if !dir.exists() {
+        for legacy in ["CineSave", "DocumentaryFilm"] {
+            let legacy_dir = base.join(legacy);
+            if legacy_dir.exists() && fs::rename(&legacy_dir, &dir).is_ok() {
+                break;
+            }
+        }
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -137,6 +141,83 @@ fn sanitize_filename(name: &str) -> String {
 #[tauri::command]
 fn get_proxy_port(state: tauri::State<ProxyPortState>) -> u16 {
     state.0
+}
+
+#[tauri::command]
+async fn fetch_home_feed(app: AppHandle) -> Result<serde_json::Value, String> {
+    let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg("index.mjs").arg("home").current_dir(&scraper_dir);
+        apply_no_window(&mut cmd);
+
+        let output = cmd.output().map_err(|e| format!("Failed to run node: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Home feed error: {}", err));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str(&stdout)
+            .map_err(|e| format!("Invalid JSON from home feed: {} ({})", e, stdout))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_recommendations(
+    app: AppHandle,
+    media_type: String,
+    tmdb_id: String,
+) -> Result<serde_json::Value, String> {
+    let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg("index.mjs")
+            .arg("recommend")
+            .arg(&media_type)
+            .arg(&tmdb_id)
+            .current_dir(&scraper_dir);
+        apply_no_window(&mut cmd);
+
+        let output = cmd.output().map_err(|e| format!("Failed to run node: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Recommendations error: {}", err));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str(&stdout)
+            .map_err(|e| format!("Invalid JSON from recommendations: {} ({})", e, stdout))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_media_details(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
+    let scraper_dir = resolve_scraper_dir(&app)?;
+    let node_bin = resolve_bin(&app, "node.exe");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg("index.mjs")
+            .arg("details")
+            .arg(&url)
+            .current_dir(&scraper_dir);
+        apply_no_window(&mut cmd);
+
+        let output = cmd.output().map_err(|e| format!("Failed to run node: {}", e))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Details error: {}", err));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str(&stdout)
+            .map_err(|e| format!("Invalid JSON from details: {} ({})", e, stdout))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -427,7 +508,23 @@ fn get_download_location(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn pick_download_location(app: AppHandle) -> Result<Option<String>, String> {
+fn set_download_location(app: AppHandle, path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Download path cannot be empty.".into());
+    }
+    let dir = PathBuf::from(trimmed);
+    fs::create_dir_all(&dir).map_err(|e| format!("Invalid folder path: {}", e))?;
+    let path_str = dir.to_string_lossy().to_string();
+    let settings_path = get_settings_path(&app)?;
+    let data = serde_json::json!({ "download_dir": path_str });
+    fs::write(&settings_path, serde_json::to_string_pretty(&data).unwrap())
+        .map_err(|e| e.to_string())?;
+    Ok(path_str)
+}
+
+#[tauri::command]
+async fn pick_download_location(app: AppHandle, save: Option<bool>) -> Result<Option<String>, String> {
     let current = get_downloads_dir(&app).ok();
     let picked = tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = rfd::FileDialog::new().set_title("Choose Download Folder");
@@ -441,10 +538,12 @@ async fn pick_download_location(app: AppHandle) -> Result<Option<String>, String
 
     if let Some(folder) = picked {
         let path_str = folder.to_string_lossy().to_string();
-        let settings_path = get_settings_path(&app)?;
-        let data = serde_json::json!({ "download_dir": path_str });
-        fs::write(&settings_path, serde_json::to_string_pretty(&data).unwrap())
-            .map_err(|e| e.to_string())?;
+        if save.unwrap_or(true) {
+            let settings_path = get_settings_path(&app)?;
+            let data = serde_json::json!({ "download_dir": path_str });
+            fs::write(&settings_path, serde_json::to_string_pretty(&data).unwrap())
+                .map_err(|e| e.to_string())?;
+        }
         return Ok(Some(path_str));
     }
     Ok(None)
@@ -625,6 +724,7 @@ pub fn run() {
                     .arg("proxy")
                     .arg(proxy_port.to_string())
                     .current_dir(scraper_dir)
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 apply_no_window(&mut cmd);
@@ -660,12 +760,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_proxy_port,
+            fetch_home_feed,
+            fetch_recommendations,
+            get_media_details,
             browse_catalog,
             list_episodes,
             extract_stream,
             download_video,
             cancel_download,
             get_download_location,
+            set_download_location,
             pick_download_location,
             open_downloads_folder,
             reveal_in_folder,
