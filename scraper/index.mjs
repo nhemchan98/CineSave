@@ -347,10 +347,18 @@ function parseMediaRef(rawUrl) {
 }
 
 async function launchBrowser() {
-  return chromium.launch({
-    channel: 'msedge',
-    headless: true,
-  });
+  const candidates = [{ channel: 'msedge' }, { channel: 'chrome' }, {}];
+  let lastErr = null;
+  for (const opt of candidates) {
+    try {
+      return await chromium.launch({ ...opt, headless: true });
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `Could not launch Microsoft Edge or Google Chrome (${stripAnsi(lastErr?.message || lastErr)}). Please install Edge or Chrome to extract/download streams.`
+  );
 }
 
 async function cmdBrowse(targetUrl) {

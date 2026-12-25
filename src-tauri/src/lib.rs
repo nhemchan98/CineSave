@@ -48,18 +48,40 @@ fn apply_no_window(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+fn clean_win_path(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with(r"UNC\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    p
+}
+
 fn resolve_scraper_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let res_dir = app.path().resource_dir().unwrap_or_else(|_| cwd.clone());
-    let candidates = [
-        cwd.join("scraper"),
-        cwd.join("..").join("scraper"),
-        res_dir.join("scraper"),
-        res_dir.join("_up_").join("scraper"),
-    ];
+    let candidates = if cfg!(debug_assertions) {
+        [
+            cwd.join("scraper"),
+            cwd.join("..").join("scraper"),
+            res_dir.join("scraper"),
+            res_dir.join("_up_").join("scraper"),
+        ]
+    } else {
+        [
+            res_dir.join("scraper"),
+            res_dir.join("_up_").join("scraper"),
+            cwd.join("scraper"),
+            cwd.join("..").join("scraper"),
+        ]
+    };
     for c in candidates {
         if c.join("index.mjs").exists() {
-            return Ok(c);
+            return Ok(clean_win_path(c));
         }
     }
     Err("Could not locate scraper/index.mjs".into())
@@ -68,15 +90,24 @@ fn resolve_scraper_dir(app: &AppHandle) -> Result<PathBuf, String> {
 fn resolve_bin(app: &AppHandle, name: &str) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     let res_dir = app.path().resource_dir().unwrap_or_else(|_| cwd.clone());
-    let candidates = [
-        res_dir.join("bin").join(name),
-        res_dir.join(name),
-        cwd.join("bin").join(name),
-        cwd.join("src-tauri").join("bin").join(name),
-    ];
+    let candidates = if cfg!(debug_assertions) {
+        [
+            cwd.join("bin").join(name),
+            cwd.join("src-tauri").join("bin").join(name),
+            res_dir.join("bin").join(name),
+            res_dir.join(name),
+        ]
+    } else {
+        [
+            res_dir.join("bin").join(name),
+            res_dir.join(name),
+            cwd.join("bin").join(name),
+            cwd.join("src-tauri").join("bin").join(name),
+        ]
+    };
     for c in candidates {
         if c.exists() {
-            return c.to_string_lossy().to_string();
+            return clean_win_path(c).to_string_lossy().to_string();
         }
     }
     name.trim_end_matches(".exe").to_string()
