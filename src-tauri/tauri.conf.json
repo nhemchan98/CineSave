@@ -57,7 +57,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU0OUVCNTRCQjFGOUREMzYKUldRMjNmbXhTN1dlNU9JSTRpV3hWcXZhVUdWYklQejZua1h2M1hpSnRNNXpmMi8wRjVmTmlaRloK",
       "endpoints": [
-        "https://github.com/nhemchan98/CineSave/releases/latest/download/latest.json"
+        "https://github.com/nhemchan98/FilmDownload/releases/latest/download/latest.json"
       ]
     }
   }

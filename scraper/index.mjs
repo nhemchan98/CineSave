@@ -10,7 +10,7 @@ import { chromium } from 'playwright-core';
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
 const REMOTE_CONFIG_URL =
-  'https://raw.githubusercontent.com/nhemchan98/CineSave/main/sources.json';
+  'https://raw.githubusercontent.com/nhemchan98/FilmDownload/main/sources.json';
 const CONFIG_CACHE_PATH = path.join(os.tmpdir(), 'film-download-sources-cache.json');
 const CONFIG_CACHE_TTL_MS = 30 * 60 * 1000;
 
