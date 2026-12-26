@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Info, Play, Plus, Check, Star } from 'lucide-react';
-import type { MovieCard } from '../types';
+import type { MovieCard, UiLang } from '../types';
+import { TRANSLATIONS } from '../i18n';
 
 interface HeroCarouselProps {
   items: MovieCard[];
   watchlistIds: Set<string>;
   externalPaused?: boolean;
+  autoPlay?: boolean;
+  uiLang?: UiLang;
   onPlay: (movie: MovieCard) => void;
   onToggleWatchlist: (movie: MovieCard) => void;
   onOpenDetails: (movie: MovieCard) => void;
@@ -15,30 +18,36 @@ export function HeroCarousel({
   items,
   watchlistIds,
   externalPaused = false,
+  autoPlay = true,
+  uiLang = 'en',
   onPlay,
   onToggleWatchlist,
   onOpenDetails,
 }: HeroCarouselProps) {
+  const t = TRANSLATIONS[uiLang];
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [failedLogos, setFailedLogos] = useState<Set<string>>(() => new Set());
 
   const count = items.length;
   const safeIndex = count > 0 ? index % count : 0;
   const active = items[safeIndex];
 
   useEffect(() => {
-    if (count <= 1 || paused || externalPaused) return;
+    if (!autoPlay || count <= 1 || paused || externalPaused) return;
     const id = window.setInterval(() => {
       setIndex((i) => (i + 1) % count);
     }, 7000);
     return () => window.clearInterval(id);
-  }, [count, paused, externalPaused]);
+  }, [autoPlay, count, paused, externalPaused]);
 
   if (!active) return null;
 
   const isSaved = watchlistIds.has(active.id);
   const mediaLabel =
-    active.mediaType === 'tv' || active.url.includes('/tv/') ? 'SERIES' : 'MOVIE';
+    active.mediaType === 'tv' || active.url.includes('/tv/')
+      ? t.series.toUpperCase()
+      : t.movie;
   const counterLabel = `${String(safeIndex + 1).padStart(2, '0')} / ${String(count).padStart(2, '0')}`;
 
   return (
@@ -77,11 +86,26 @@ export function HeroCarousel({
 
       <div className="hero-inner">
         <div className="hero-eyebrow">
-          <span className="hero-eyebrow-tag">FEATURED</span>
+          <span className="hero-eyebrow-tag">{t.featured}</span>
           <span className="hero-eyebrow-count">{counterLabel}</span>
         </div>
 
-        <h1 className="hero-title">{active.title}</h1>
+        {active.logo && !failedLogos.has(active.id) ? (
+          <img
+            src={active.logo}
+            alt={active.title}
+            className="hero-logo-img"
+            onError={() =>
+              setFailedLogos((prev) => {
+                const next = new Set(prev);
+                next.add(active.id);
+                return next;
+              })
+            }
+          />
+        ) : (
+          <h1 className="hero-title">{active.title}</h1>
+        )}
 
         <div className="hero-meta">
           {active.rating && (
@@ -101,37 +125,37 @@ export function HeroCarousel({
         <div className="hero-actions">
           <button className="hero-btn-primary" onClick={() => onPlay(active)}>
             <Play size={16} fill="currentColor" />
-            <span>Play</span>
+            <span>{t.play}</span>
           </button>
           <button
             className={`hero-btn-icon ${isSaved ? 'saved' : ''}`}
             onClick={() => onToggleWatchlist(active)}
-            title={isSaved ? 'Remove from Watchlist' : 'Add to Watchlist'}
+            title={isSaved ? t.removeWatchlist : t.addWatchlist}
           >
             {isSaved ? <Check size={18} /> : <Plus size={18} />}
           </button>
           <button
             className="hero-btn-icon"
             onClick={() => onOpenDetails(active)}
-            title="More details & trailer"
+            title={t.moreDetails}
           >
             <Info size={18} />
           </button>
         </div>
-
-        {count > 1 && (
-          <div className="hero-dots">
-            {items.map((item, idx) => (
-              <button
-                key={item.id}
-                className={`hero-dot ${idx === safeIndex ? 'active' : ''}`}
-                onClick={() => setIndex(idx)}
-                aria-label={`Show ${item.title}`}
-              />
-            ))}
-          </div>
-        )}
       </div>
+
+      {count > 1 && (
+        <div className="hero-dots">
+          {items.map((item, idx) => (
+            <button
+              key={item.id}
+              className={`hero-dot ${idx === safeIndex ? 'active' : ''}`}
+              onClick={() => setIndex(idx)}
+              aria-label={`Show ${item.title}`}
+            />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

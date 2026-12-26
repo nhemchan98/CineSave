@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    movy_desktop_lib::run()
+    film_download_lib::run()
 }

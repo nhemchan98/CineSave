@@ -1,7 +1,7 @@
 {
-  "name": "movy-desktop",
+  "name": "film-download",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "module",
   "scripts": {
     "dev": "vite",

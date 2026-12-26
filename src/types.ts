@@ -5,6 +5,7 @@ export interface MovieCard {
   rating: string;
   poster: string;
   backdrop?: string;
+  logo?: string;
   overview?: string;
   mediaType?: 'movie' | 'tv';
   url: string;
@@ -112,3 +113,32 @@ export interface HistoryItem extends MovieCard {
   progressSec?: number;
   durationSec?: number;
 }
+
+export type AccentTheme = 'crimson' | 'ocean' | 'emerald' | 'amber';
+export type CardSize = 'compact' | 'standard' | 'large';
+export type UiLang = 'en' | 'km';
+
+export interface UiPrefs {
+  accent: AccentTheme;
+  cardSize: CardSize;
+  dockLabels: boolean;
+  heroAutoPlay: boolean;
+  defaultLang: string;
+  uiLang: UiLang;
+}
+
+export interface DiscordPrefs {
+  enabled: boolean;
+  clientId: string;
+}
+
+export const KEYBOARD_SHORTCUTS: ReadonlyArray<{ keys: string[]; label: string }> = [
+  { keys: ['/'], label: 'Focus search bar' },
+  { keys: ['Ctrl', 'K'], label: 'Quick search / paste link' },
+  { keys: ['Space', 'K'], label: 'Play / Pause video' },
+  { keys: ['F'], label: 'Toggle fullscreen (Direct player)' },
+  { keys: ['M'], label: 'Mute / Unmute audio' },
+  { keys: ['←', '→'], label: 'Seek backward / forward 10s' },
+  { keys: ['Esc'], label: 'Close modal, menu, or player' },
+  { keys: ['?'], label: 'Show keyboard shortcuts' },
+];

@@ -96,6 +96,24 @@ export function VideoPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [subsEnabled, setSubsEnabled] = useState(true);
   const [waitSec, setWaitSec] = useState(0);
+  const [fitMode, setFitMode] = useState<'fit' | 'fill' | 'zoom'>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('fd_player_prefs') || '{}');
+      return raw.fitMode === 'fill' || raw.fitMode === 'zoom' ? raw.fitMode : 'fit';
+    } catch {
+      return 'fit';
+    }
+  });
+
+  function cycleFitMode() {
+    const order: Array<'fit' | 'fill' | 'zoom'> = ['fit', 'fill', 'zoom'];
+    const next = order[(order.indexOf(fitMode) + 1) % order.length];
+    setFitMode(next);
+    try {
+      const prev = JSON.parse(localStorage.getItem('fd_player_prefs') || '{}');
+      localStorage.setItem('fd_player_prefs', JSON.stringify({ ...prev, fitMode: next }));
+    } catch {}
+  }
 
   const isLoadingDirect = !playerState.useVidyEmbed && !playerState.src && !playerError;
   useEffect(() => {
@@ -282,7 +300,7 @@ export function VideoPlayer({
               className="theater-pill-btn"
               disabled={isOffline || progBusy}
               onClick={() => onDownload(playerState.movie!)}
-              title={isOffline ? 'Already saved offline' : 'Download for offline'}
+              title={isOffline ? 'Already downloaded' : 'Download video'}
             >
               {progBusy ? (
                 <Loader2 className="spin" size={14} />
@@ -420,7 +438,7 @@ export function VideoPlayer({
             ref={videoRef}
             playsInline
             crossOrigin="anonymous"
-            className="theater-video"
+            className={`theater-video mode-${fitMode}`}
             onClick={togglePlay}
             onDoubleClick={toggleFullscreen}
             onPlay={() => setPlaying(true)}
@@ -544,6 +562,14 @@ export function VideoPlayer({
                     <Subtitles size={18} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className={`theater-speed-btn ${fitMode !== 'fit' ? 'active-mode' : ''}`}
+                  onClick={cycleFitMode}
+                  title="Video scale mode (Fit / Fill / Zoom to remove black borders)"
+                >
+                  {fitMode === 'fit' ? 'Fit' : fitMode === 'fill' ? 'Fill' : 'Zoom'}
+                </button>
                 <button className="theater-speed-btn" onClick={onCycleSpeed} title="Playback speed">
                   {playbackRate}x
                 </button>

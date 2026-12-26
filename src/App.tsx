@@ -1,9 +1,8 @@
-// movy-desktop/src/App.tsx
+// film-download/src/App.tsx
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import Hls from 'hls.js';
@@ -25,26 +24,34 @@ import {
   Layers,
   Bookmark,
   History,
-  RefreshCw,
   ArrowUp,
   Settings,
   ChevronRight,
-  Minus,
-  Square,
-  Copy,
   RotateCw,
+  Home,
+  Film,
+  Tv,
+  Clapperboard,
+  Flower2,
+  Filter,
+  FolderDown,
+  ArrowLeft,
+  Keyboard,
 } from 'lucide-react';
-import type {
-  DownloadedItem,
-  DownloadProgress,
-  EpisodeItem,
-  HistoryItem,
-  HomeFeedResult,
-  HomeRow,
-  MediaDetails,
-  MovieCard,
-  StreamResult,
+import {
+  type DiscordPrefs,
+  type DownloadedItem,
+  type DownloadProgress,
+  type EpisodeItem,
+  type HistoryItem,
+  type HomeFeedResult,
+  type HomeRow,
+  type MediaDetails,
+  type MovieCard,
+  type StreamResult,
+  type UiPrefs,
 } from './types';
+import { getShortcutRows, TRANSLATIONS } from './i18n';
 import { HeroCarousel } from './components/HeroCarousel';
 import { DetailModal } from './components/DetailModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -82,6 +89,96 @@ const LANG_FILTERS = [
   { label: 'Thai', code: 'th' },
   { label: 'Khmer', code: 'km' },
 ];
+
+const GENRE_LIST = [
+  { label: 'Action', slug: 'action' },
+  { label: 'Adventure', slug: 'adventure' },
+  { label: 'Animation', slug: 'animation' },
+  { label: 'Comedy', slug: 'comedy' },
+  { label: 'Crime', slug: 'crime' },
+  { label: 'Documentary', slug: 'documentary' },
+  { label: 'Drama', slug: 'drama' },
+  { label: 'Family', slug: 'family' },
+  { label: 'Fantasy', slug: 'fantasy' },
+  { label: 'History', slug: 'history' },
+  { label: 'Horror', slug: 'horror' },
+  { label: 'Music', slug: 'music' },
+  { label: 'Mystery', slug: 'mystery' },
+  { label: 'Romance', slug: 'romance' },
+  { label: 'Sci-Fi', slug: 'science-fiction' },
+  { label: 'Thriller', slug: 'thriller' },
+  { label: 'War', slug: 'war' },
+  { label: 'Western', slug: 'western' },
+];
+
+const MOVIES_URL = 'https://www.vidy.st/browse/movie';
+const SERIES_URL = 'https://www.vidy.st/browse/tv';
+const DOCS_URL = 'https://www.vidy.st/browse/movie?genres=documentary';
+const ANIME_URL = 'https://www.vidy.st/browse/tv?genres=animation&lang=ja';
+
+const COLLECTION_PRESETS = [
+  { label: 'Top Rated', url: 'https://www.vidy.st/browse/movie?list=top_rated' },
+  { label: 'Coming Soon', url: 'https://www.vidy.st/browse/movie?list=upcoming' },
+  { label: 'Top Series', url: 'https://www.vidy.st/browse/tv?list=top_rated' },
+];
+
+const UI_PREFS_KEY = 'fd_ui_prefs';
+const DEFAULT_UI_PREFS: UiPrefs = {
+  accent: 'crimson',
+  cardSize: 'standard',
+  dockLabels: false,
+  heroAutoPlay: true,
+  defaultLang: '',
+  uiLang: 'en',
+};
+
+function readUiPrefs(): UiPrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(UI_PREFS_KEY) || '{}');
+    const accent = ['crimson', 'ocean', 'emerald', 'amber'].includes(raw.accent)
+      ? raw.accent
+      : 'crimson';
+    const cardSize = ['compact', 'standard', 'large'].includes(raw.cardSize)
+      ? raw.cardSize
+      : 'standard';
+    const uiLang = raw.uiLang === 'km' ? 'km' : 'en';
+    return {
+      accent,
+      cardSize,
+      dockLabels: Boolean(raw.dockLabels),
+      heroAutoPlay: typeof raw.heroAutoPlay === 'boolean' ? raw.heroAutoPlay : true,
+      defaultLang: typeof raw.defaultLang === 'string' ? raw.defaultLang : '',
+      uiLang,
+    };
+  } catch {
+    return DEFAULT_UI_PREFS;
+  }
+}
+
+function getBrowseTitle(url: string): string {
+  if (url.startsWith('search:')) {
+    return `Search: "${url.slice(7).trim()}"`;
+  }
+  try {
+    const u = new URL(url);
+    const isTv = u.pathname.includes('/tv');
+    const genre = u.searchParams.get('genres') || '';
+    const lang = u.searchParams.get('lang') || '';
+    const list = (u.searchParams.get('list') || '').toLowerCase();
+    if (list === 'top_rated' && !genre) return isTv ? 'Top Rated Series' : 'Top Rated Movies';
+    if (list === 'upcoming' && !genre) return isTv ? 'Airing Soon' : 'Coming Soon';
+    if (list === 'now_playing' && !genre) return isTv ? 'Airing Today' : 'Now Playing';
+    if (isTv && genre === 'animation' && lang === 'ja') return 'Anime';
+    if (isTv && genre === 'documentary') return 'Documentary Series';
+    if (genre) {
+      const match = GENRE_LIST.find((g) => g.slug === genre);
+      if (match) return isTv ? `${match.label} Series` : match.label;
+    }
+    if (isTv) return 'TV Series';
+    if (u.pathname.includes('/movie')) return 'Movies';
+  } catch {}
+  return 'Explore';
+}
 
 function withLangParam(baseUrl: string, lang: string): string {
   try {
@@ -179,9 +276,11 @@ function parseExternalWatchLink(raw: string): {
   episode?: number;
 } | null {
   const trimmed = raw.trim();
-  if (!/^https?:\/\//i.test(trimmed) && !/^(www\.)?(1tube\.org|vidy\.st|themoviedb\.org|movy\.sx)\//i.test(trimmed)) {
-    return null;
-  }
+  const looksLikeUrl =
+    /^https?:\/\//i.test(trimmed) ||
+    /^[a-z0-9-]+(\.[a-z0-9-]+)+\/\S+/i.test(trimmed);
+  if (!looksLikeUrl) return null;
+
   try {
     const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
     const host = u.hostname.replace(/^www\./i, '').toLowerCase();
@@ -199,11 +298,11 @@ function parseExternalWatchLink(raw: string): {
       };
     }
 
-    if (host === 'vidy.st' || host === 'movy.sx' || host === 'themoviedb.org') {
-      const m = u.pathname.match(/\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?/i);
-      if (!m) return null;
-      const qSeason = Number(u.searchParams.get('season') || m[3] || 0);
-      const qEpisode = Number(u.searchParams.get('episode') || m[4] || 0);
+    // Universal match: any URL with /movie/{id} or /tv/{id} (vidy.st, themoviedb.org, meowtv.ru, movy.sx, embeds...)
+    const m = u.pathname.match(/\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?(?:[/?#]|$|-)/i);
+    if (m) {
+      const qSeason = Number(u.searchParams.get('season') || u.searchParams.get('s') || m[3] || 0);
+      const qEpisode = Number(u.searchParams.get('episode') || u.searchParams.get('e') || m[4] || 0);
       return {
         mediaType: m[1].toLowerCase() === 'tv' ? 'tv' : 'movie',
         tmdbId: m[2],
@@ -217,6 +316,28 @@ function parseExternalWatchLink(raw: string): {
   return null;
 }
 
+const DISCORD_PREFS_KEY = 'fd_discord_prefs';
+
+function readDiscordPrefs(): DiscordPrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DISCORD_PREFS_KEY) || '{}');
+    return {
+      enabled: Boolean(raw.enabled),
+      clientId: typeof raw.clientId === 'string' ? raw.clientId : '',
+    };
+  } catch {
+    return { enabled: false, clientId: '' };
+  }
+}
+
+interface ToastItem {
+  id: string;
+  kind: 'ok' | 'err';
+  title: string;
+  detail: string;
+  path?: string;
+}
+
 function withPageParam(baseUrl: string, page: number): string {
   if (page <= 1) return baseUrl;
   try {
@@ -228,21 +349,34 @@ function withPageParam(baseUrl: string, page: number): string {
   }
 }
 
+const HOME_CACHE_KEY = 'fd_home_cache';
+
+function readHomeCache(): { featured: MovieCard[]; rows: HomeRow[] } | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
+    if (!raw || !Array.isArray(raw.featured) || !Array.isArray(raw.rows)) return null;
+    if (raw.featured.length === 0 && raw.rows.length === 0) return null;
+    return { featured: raw.featured, rows: raw.rows };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState<'browse' | 'library' | 'history' | 'watchlist'>('browse');
   const [homeMode, setHomeMode] = useState(true);
-  const [homeFeatured, setHomeFeatured] = useState<MovieCard[]>([]);
-  const [homeRows, setHomeRows] = useState<HomeRow[]>([]);
+  const [homeFeatured, setHomeFeatured] = useState<MovieCard[]>(() => readHomeCache()?.featured || []);
+  const [homeRows, setHomeRows] = useState<HomeRow[]>(() => readHomeCache()?.rows || []);
   const [loadingHome, setLoadingHome] = useState(false);
   const [recommended, setRecommended] = useState<{ seedTitle: string; items: MovieCard[] } | null>(null);
   const [dlStats, setDlStats] = useState<Record<string, { speedBps: number; etaSec: number }>>({});
   const [scrolled, setScrolled] = useState(false);
-  const [isMaximized, setIsMaximized] = useState(false);
   const [detailMovie, setDetailMovie] = useState<MovieCard | null>(null);
   const [detailTarget, setDetailTarget] = useState<{ season?: number; episode?: number }>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => readUiPrefs());
   const [browseUrl, setBrowseUrl] = useState(PRESET_SOURCES[0].url);
-  const [selectedLang, setSelectedLang] = useState('');
+  const [selectedLang, setSelectedLang] = useState(() => readUiPrefs().defaultLang);
   const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [lastCategoryUrl, setLastCategoryUrl] = useState(PRESET_SOURCES[0].url);
   const [pageNum, setPageNum] = useState(1);
@@ -253,6 +387,11 @@ export default function App() {
   const [movies, setMovies] = useState<MovieCard[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [catalogError, setCatalogError] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [genreMenuOpen, setGenreMenuOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [discordPrefs, setDiscordPrefs] = useState<DiscordPrefs>(() => readDiscordPrefs());
 
   const [watchlist, setWatchlist] = useState<MovieCard[]>(() => {
     try {
@@ -274,7 +413,14 @@ export default function App() {
   const [progressMap, setProgressMap] = useState<Record<string, DownloadProgress>>({});
   const [downloadTitles, setDownloadTitles] = useState<Record<string, { title: string; poster: string }>>({});
   const [showDownloadsMenu, setShowDownloadsMenu] = useState(false);
-  const [maxConcurrent, setMaxConcurrent] = useState<number>(1);
+  const [maxConcurrent, setMaxConcurrent] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('fd_max_concurrent') || '1');
+      return saved >= 1 && saved <= 3 ? Math.floor(saved) : 1;
+    } catch {
+      return 1;
+    }
+  });
   const [downloadQueue, setDownloadQueue] = useState<QueuedDownload[]>([]);
   const [runningCount, setRunningCount] = useState(0);
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
@@ -284,10 +430,12 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNote, setUpdateNote] = useState('');
   const [playbackRate, setPlaybackRate] = useState(() => readPlayerPrefs().playbackRate);
-  const [showSearchHero, setShowSearchHero] = useState(false);
   const [switchingServer, setSwitchingServer] = useState(false);
   const [playerError, setPlayerError] = useState('');
   const [sortBy, setSortBy] = useState<'default' | 'rating' | 'year' | 'title'>('default');
+  const [offlineFilter, setOfflineFilter] = useState<'all' | 'movies' | 'series'>('all');
+  const [offlineSort, setOfflineSort] = useState<'default' | 'largest' | 'smallest' | 'title'>('default');
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [showScrollTop, setShowScrollTop] = useState(false);
 
   const [playerState, setPlayerState] = useState<PlayerState | null>(null);
@@ -305,6 +453,8 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const dlAnchorRef = useRef<HTMLDivElement | null>(null);
+  const genreAnchorRef = useRef<HTMLDivElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const cancelledIdsRef = useRef<Set<string>>(new Set());
@@ -312,6 +462,33 @@ export default function App() {
   const downloadMoviesRef = useRef<Record<string, MovieCard>>({});
   const dlRateRef = useRef<Record<string, { bytes: number; ts: number; bps: number }>>({});
   const lastRecSeedRef = useRef('');
+  const downloadTitlesRef = useRef<Record<string, { title: string; poster: string }>>({});
+  const mountInitRef = useRef(false);
+  const homeInFlightRef = useRef(false);
+
+  function pushToast(item: Omit<ToastItem, 'id'>) {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-2), { ...item, id }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5500);
+  }
+
+  useEffect(() => {
+    downloadTitlesRef.current = downloadTitles;
+  }, [downloadTitles]);
+
+  useEffect(() => {
+    if (!confirmDeleteKey) return;
+    const timer = window.setTimeout(() => setConfirmDeleteKey(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DISCORD_PREFS_KEY, JSON.stringify(discordPrefs));
+    } catch {}
+  }, [discordPrefs]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -330,20 +507,13 @@ export default function App() {
   }, [playbackRate]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
     try {
-      const win = getCurrentWindow();
-      win.isMaximized().then(setIsMaximized).catch(() => {});
-      win.onResized(() => {
-        win.isMaximized().then(setIsMaximized).catch(() => {});
-      }).then((fn) => {
-        unlisten = fn;
-      }).catch(() => {});
+      localStorage.setItem(UI_PREFS_KEY, JSON.stringify(uiPrefs));
     } catch {}
-    return () => {
-      unlisten?.();
-    };
-  }, []);
+    document.documentElement.dataset.accent = uiPrefs.accent;
+    document.documentElement.dataset.cardSize = uiPrefs.cardSize;
+    document.documentElement.lang = uiPrefs.uiLang;
+  }, [uiPrefs]);
 
   useEffect(() => {
     localStorage.setItem('cinesave_watchlist', JSON.stringify(watchlist));
@@ -404,37 +574,62 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
-        if (settingsOpen) setSettingsOpen(false);
+        if (shortcutsOpen) setShortcutsOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
         else if (detailMovie) setDetailMovie(null);
         else if (offlineGroupModal) setOfflineGroupModal(null);
         else if (seriesModal) setSeriesModal(null);
+        else if (genreMenuOpen) setGenreMenuOpen(false);
+        else if (showDownloadsMenu) setShowDownloadsMenu(false);
+        else if (searchOpen) setSearchOpen(false);
+        return;
+      }
+
+      if (!inInput && e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
         return;
       }
 
       if (!inInput && (e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k'))) {
         e.preventDefault();
-        setShowSearchHero(true);
+        setGenreMenuOpen(false);
+        setShowDownloadsMenu(false);
+        setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 40);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playerState, offlineGroupModal, seriesModal, detailMovie, settingsOpen]);
+  }, [
+    playerState,
+    offlineGroupModal,
+    seriesModal,
+    detailMovie,
+    settingsOpen,
+    shortcutsOpen,
+    genreMenuOpen,
+    showDownloadsMenu,
+    searchOpen,
+  ]);
 
   useEffect(() => {
-    getVersion().then(setAppVersion).catch(() => {});
-    invoke<number>('get_proxy_port')
-      .then(setProxyPort)
-      .catch(() => {});
+    if (!mountInitRef.current) {
+      mountInitRef.current = true;
+      getVersion().then(setAppVersion).catch(() => {});
+      invoke<number>('get_proxy_port')
+        .then(setProxyPort)
+        .catch(() => {});
 
-    loadHomeFeed();
-    refreshLibrary();
+      loadHomeFeed();
+      refreshLibrary();
 
-    check()
-      .then((u) => {
-        if (u) setPendingUpdate(u);
-      })
-      .catch(() => {});
+      check()
+        .then((u) => {
+          if (u) setPendingUpdate(u);
+        })
+        .catch(() => {});
+    }
 
     const unlistenPromise = listen<DownloadProgress>('download-progress', (event) => {
       const payload = event.payload;
@@ -467,6 +662,22 @@ export default function App() {
       }
       if (payload.status === 'completed') {
         refreshLibrary();
+        const title =
+          downloadTitlesRef.current[payload.id]?.title || payload.title || 'Download complete';
+        pushToast({
+          kind: 'ok',
+          title: 'Saved to Downloads',
+          detail: title,
+          path: payload.detail,
+        });
+      } else if (payload.status === 'error') {
+        const title =
+          downloadTitlesRef.current[payload.id]?.title || payload.title || payload.id;
+        pushToast({
+          kind: 'err',
+          title: `Failed: ${title}`,
+          detail: payload.detail || 'Download error',
+        });
       }
     });
 
@@ -474,6 +685,23 @@ export default function App() {
       unlistenPromise.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    if (!discordPrefs.enabled || !discordPrefs.clientId.trim()) {
+      invoke('clear_discord_rpc').catch(() => {});
+      return;
+    }
+    if (playerState) {
+      const mode = playerState.playlist ? 'Watching downloaded' : 'Watching on Film Download';
+      invoke('set_discord_rpc', {
+        clientId: discordPrefs.clientId.trim(),
+        details: playerState.title,
+        statusText: mode,
+      }).catch(() => {});
+    } else {
+      invoke('clear_discord_rpc').catch(() => {});
+    }
+  }, [playerState?.key, playerState?.title, discordPrefs.enabled, discordPrefs.clientId]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -570,6 +798,12 @@ export default function App() {
   }, [searchQuery, tab]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('fd_max_concurrent', String(maxConcurrent));
+    } catch {}
+  }, [maxConcurrent]);
+
+  useEffect(() => {
     if (runningCount >= maxConcurrent || downloadQueue.length === 0) return;
     const available = maxConcurrent - runningCount;
     const toStart = downloadQueue.slice(0, available);
@@ -580,15 +814,22 @@ export default function App() {
   }, [downloadQueue, runningCount, maxConcurrent]);
 
   useEffect(() => {
-    if (!showDownloadsMenu) return;
+    if (!showDownloadsMenu && !genreMenuOpen && !searchOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (dlAnchorRef.current && !dlAnchorRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (showDownloadsMenu && dlAnchorRef.current && !dlAnchorRef.current.contains(target)) {
         setShowDownloadsMenu(false);
+      }
+      if (genreMenuOpen && genreAnchorRef.current && !genreAnchorRef.current.contains(target)) {
+        setGenreMenuOpen(false);
+      }
+      if (searchOpen && !searchQuery.trim() && searchBoxRef.current && !searchBoxRef.current.contains(target)) {
+        setSearchOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [showDownloadsMenu]);
+  }, [showDownloadsMenu, genreMenuOpen, searchOpen, searchQuery]);
 
   useEffect(() => {
     if (tab !== 'browse' || homeMode || loadingCatalog || loadingMore || isWebSearch || !hasMore || movies.length === 0) return;
@@ -609,23 +850,32 @@ export default function App() {
   async function loadHomeFeed() {
     setHomeMode(true);
     setIsWebSearch(false);
-    setLoadingHome(true);
+    if (homeInFlightRef.current) return;
+    homeInFlightRef.current = true;
+    const hasExisting = homeFeatured.length > 0 || homeRows.length > 0;
+    if (!hasExisting) setLoadingHome(true);
     setApiStatus('checking');
     setCatalogError('');
     try {
       const res = await invoke<HomeFeedResult>('fetch_home_feed');
       if (res.ok) {
-        setHomeFeatured(res.featured || []);
-        setHomeRows(res.rows || []);
+        const featured = res.featured || [];
+        const rows = res.rows || [];
+        setHomeFeatured(featured);
+        setHomeRows(rows);
         setApiStatus('online');
+        try {
+          localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ featured, rows, ts: Date.now() }));
+        } catch {}
       } else {
         setApiStatus('offline');
-        setCatalogError(res.error || 'Failed to load home feed');
+        if (!hasExisting) setCatalogError(res.error || 'Failed to load home feed');
       }
     } catch (err) {
       setApiStatus('offline');
-      setCatalogError(String(err));
+      if (!hasExisting) setCatalogError(String(err));
     } finally {
+      homeInFlightRef.current = false;
       setLoadingHome(false);
     }
   }
@@ -734,7 +984,7 @@ export default function App() {
           episode: parsedLink.episode,
         });
         setDetailMovie(card);
-        setShowSearchHero(false);
+        setSearchOpen(false);
         setSearchQuery('');
       } catch (err) {
         setCatalogError(String(err));
@@ -767,9 +1017,17 @@ export default function App() {
     }
   }
 
-  function handlePickLocation() {
+  async function handlePickLocation() {
     setShowDownloadsMenu(false);
-    setSettingsOpen(true);
+    try {
+      const picked = await invoke<string | null>('pick_download_location', { save: true });
+      if (picked) {
+        setDownloadLocation(picked);
+        refreshLibrary();
+      }
+    } catch (err) {
+      setCatalogError(String(err));
+    }
   }
 
   async function openSeriesModal(movie: MovieCard, season = 1) {
@@ -1059,7 +1317,7 @@ export default function App() {
       : [];
     setPlayerState({
       key: item.id || item.filename,
-      title: `${item.title} · Offline`,
+      title: `${item.title} · Downloaded`,
       src: `http://127.0.0.1:${proxyPort}/local?path=${encodeURIComponent(item.path)}`,
       isHls: false,
       subtitles: subs,
@@ -1177,6 +1435,19 @@ export default function App() {
     return Array.from(map.values());
   })();
 
+  const filteredOfflineGroups = offlineGroups
+    .filter((g) => {
+      if (offlineFilter === 'movies') return g.items.length === 1;
+      if (offlineFilter === 'series') return g.items.length > 1;
+      return true;
+    })
+    .sort((a, b) => {
+      if (offlineSort === 'largest') return b.totalBytes - a.totalBytes;
+      if (offlineSort === 'smallest') return a.totalBytes - b.totalBytes;
+      if (offlineSort === 'title') return a.name.localeCompare(b.name);
+      return 0;
+    });
+
   const recSeed = watchHistory[0] || watchlist[0] || null;
   useEffect(() => {
     if (!recSeed) {
@@ -1212,158 +1483,332 @@ export default function App() {
     ? offlineGroups.find((g) => g.name === offlineGroupModal) || null
     : null;
 
-  const overlayTopbar = tab === 'browse' && homeMode && !scrolled && !showSearchHero;
+  const overlayTopbar = tab === 'browse' && homeMode && !scrolled;
+
+  const isMoviesActive =
+    tab === 'browse' && !homeMode && !isWebSearch && browseUrl.includes('/browse/movie') && !browseUrl.includes('genres=');
+  const isSeriesActive =
+    tab === 'browse' && !homeMode && !isWebSearch && browseUrl.includes('/browse/tv') && !browseUrl.includes('genres=');
+  const isDocsActive =
+    tab === 'browse' && !homeMode && !isWebSearch && browseUrl.includes('genres=documentary');
+  const isAnimeActive =
+    tab === 'browse' && !homeMode && !isWebSearch && browseUrl.includes('genres=animation') && browseUrl.includes('lang=ja');
+  const activeGenreSlug = (() => {
+    try {
+      const u = new URL(browseUrl);
+      return u.searchParams.get('genres') || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  function updateUiPrefs(patch: Partial<UiPrefs>) {
+    setUiPrefs((prev) => ({ ...prev, ...patch }));
+    if (patch.defaultLang !== undefined) {
+      setSelectedLang(patch.defaultLang);
+    }
+  }
+
+  function handleExportBackup() {
+    const payload = {
+      app: 'Film Download',
+      version: appVersion,
+      exportedAt: new Date().toISOString(),
+      watchlist,
+      watchHistory,
+      uiPrefs,
+      playerPrefs: readPlayerPrefs(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `film-download-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleImportBackup(file: File): Promise<{ ok: boolean; text: string }> {
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== 'object') {
+        return { ok: false, text: 'Invalid backup file format.' };
+      }
+      let addedW = 0;
+      let addedH = 0;
+      if (Array.isArray(parsed.watchlist)) {
+        const incoming = parsed.watchlist.filter(
+          (item: unknown): item is MovieCard =>
+            Boolean(item && typeof item === 'object' && 'id' in item && 'url' in item)
+        );
+        setWatchlist((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          const merged = [...prev];
+          for (const item of incoming) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+              addedW++;
+            }
+          }
+          return merged;
+        });
+      }
+      if (Array.isArray(parsed.watchHistory)) {
+        const incoming = parsed.watchHistory.filter(
+          (item: unknown): item is HistoryItem =>
+            Boolean(item && typeof item === 'object' && 'id' in item && 'url' in item)
+        );
+        setWatchHistory((prev) => {
+          const map = new Map<string, HistoryItem>();
+          for (const item of prev) map.set(item.id, item);
+          for (const item of incoming) {
+            const cur = map.get(item.id);
+            if (!cur || (item.watchedAt || 0) > (cur.watchedAt || 0)) {
+              if (!cur) addedH++;
+              map.set(item.id, item);
+            }
+          }
+          return Array.from(map.values()).sort((a, b) => (b.watchedAt || 0) - (a.watchedAt || 0));
+        });
+      }
+      if (parsed.uiPrefs && typeof parsed.uiPrefs === 'object') {
+        const p = parsed.uiPrefs as Partial<UiPrefs>;
+        const patch: Partial<UiPrefs> = {};
+        if (p.accent && ['crimson', 'ocean', 'emerald', 'amber'].includes(p.accent)) {
+          patch.accent = p.accent;
+        }
+        if (p.cardSize && ['compact', 'standard', 'large'].includes(p.cardSize)) {
+          patch.cardSize = p.cardSize;
+        }
+        if (typeof p.dockLabels === 'boolean') patch.dockLabels = p.dockLabels;
+        if (typeof p.heroAutoPlay === 'boolean') patch.heroAutoPlay = p.heroAutoPlay;
+        if (typeof p.defaultLang === 'string') patch.defaultLang = p.defaultLang;
+        if (p.uiLang === 'en' || p.uiLang === 'km') patch.uiLang = p.uiLang;
+        updateUiPrefs(patch);
+      }
+      if (parsed.playerPrefs && typeof parsed.playerPrefs === 'object') {
+        const rate = Number((parsed.playerPrefs as { playbackRate?: unknown }).playbackRate);
+        if ([1, 1.25, 1.5, 2].includes(rate)) setPlaybackRate(rate);
+      }
+      return {
+        ok: true,
+        text: `Imported successfully (+${addedW} watchlist, +${addedH} history).`,
+      };
+    } catch {
+      return { ok: false, text: 'Could not read JSON backup file.' };
+    }
+  }
+
+  const t = TRANSLATIONS[uiPrefs.uiLang];
+  const shortcuts = getShortcutRows(t);
 
   return (
     <div className="app-shell">
-      <header
-        className={`topbar ${overlayTopbar ? 'topbar-overlay' : ''}`}
-        data-tauri-drag-region
-      >
-        <div
-          className="brand"
-          onClick={() => {
-            setTab('browse');
-            setShowSearchHero(false);
-            setSearchQuery('');
-            loadHomeFeed();
-          }}
-        >
-          <img src="/logo.png" alt="Film Download" className="brand-logo" />
-          <span className="brand-title">
-            <span className="brand-film">Film</span>
-            <span className="brand-dl"> Download</span>
-          </span>
-        </div>
-
-        <nav className="nav-links">
-          <button
-            className={`nav-link ${tab === 'browse' && homeMode && !showSearchHero ? 'active' : ''}`}
-            onClick={() => {
-              setTab('browse');
-              setShowSearchHero(false);
-              setSearchQuery('');
-              loadHomeFeed();
-            }}
-          >
-            <span>Home</span>
-          </button>
-          <button
-            className={`nav-link ${tab === 'browse' && !homeMode && browseUrl === PRESET_SOURCES[1].url && !showSearchHero ? 'active' : ''}`}
-            onClick={() => {
-              setTab('browse');
-              setShowSearchHero(false);
-              setSearchQuery('');
-              loadCatalog(PRESET_SOURCES[1].url);
-            }}
-          >
-            <span>Series</span>
-          </button>
-          <button
-            className={`nav-link ${showSearchHero || (tab === 'browse' && !homeMode && browseUrl !== PRESET_SOURCES[1].url) ? 'active' : ''}`}
-            onClick={() => {
-              setTab('browse');
-              setShowSearchHero(true);
-              if (homeMode || browseUrl === PRESET_SOURCES[1].url) {
-                loadCatalog(PRESET_SOURCES[0].url);
-              }
-            }}
-          >
-            <span>Explore</span>
-          </button>
-          <button
-            className={`nav-link ${tab === 'history' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('history');
-              setShowSearchHero(false);
-              setSearchQuery('');
-            }}
-          >
-            <span>History</span>
-          </button>
-          <button
-            className={`nav-link ${tab === 'watchlist' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('watchlist');
-              setShowSearchHero(false);
-              setSearchQuery('');
-            }}
-          >
-            <span>Watchlist</span>
-            {watchlist.length > 0 && <span className="pill-count">{watchlist.length}</span>}
-          </button>
-          <button
-            className={`nav-link ${tab === 'library' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('library');
-              setShowSearchHero(false);
-              setSearchQuery('');
-              refreshLibrary();
-            }}
-          >
-            <span>Offline Library</span>
-            {downloads.length > 0 && <span className="pill-count">{downloads.length}</span>}
-          </button>
-        </nav>
+      <header className={`topbar ${overlayTopbar ? 'topbar-overlay' : ''}`}>
+        <div className="topbar-spacer" />
 
         <div className="header-actions">
-          <button
-            className={`icon-top-btn ${showSearchHero ? 'active' : ''}`}
-            onClick={() => {
-              setShowSearchHero((v) => !v);
-              setTimeout(() => searchInputRef.current?.focus(), 40);
-            }}
-            title="Search & Categories (/)"
-          >
-            <Search size={16} />
-          </button>
-          <button
-            className={`icon-top-btn ${settingsOpen ? 'active' : ''}`}
-            onClick={() => setSettingsOpen(true)}
-            title="Download Folder Settings"
-          >
-            <Settings size={16} />
-          </button>
+          <div className={`topbar-search ${searchOpen ? 'open' : ''}`} ref={searchBoxRef}>
+            {searchOpen ? (
+              <div className="topbar-search-pill">
+                <Search size={15} className="topbar-search-icon" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    if (isWebSearch && !e.target.value.trim()) {
+                      setIsWebSearch(false);
+                    }
+                  }}
+                  onKeyDown={handleSearchKeyDown}
+                  placeholder={
+                    tab === 'library'
+                      ? t.searchFilterLibrary
+                      : tab === 'history'
+                      ? t.searchFilterHistory
+                      : tab === 'watchlist'
+                      ? t.searchFilterWatchlist
+                      : t.searchPlaceholder
+                  }
+                />
+                <button
+                  type="button"
+                  className="topbar-search-x"
+                  onClick={() => {
+                    if (searchQuery) {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    } else {
+                      setSearchOpen(false);
+                    }
+                  }}
+                  title={searchQuery ? 'Clear' : 'Close search'}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="icon-circle-btn"
+                onClick={() => {
+                  setGenreMenuOpen(false);
+                  setShowDownloadsMenu(false);
+                  setSearchOpen(true);
+                  setTimeout(() => searchInputRef.current?.focus(), 40);
+                }}
+                title={t.searchTitle}
+              >
+                <Search size={16} />
+              </button>
+            )}
+          </div>
+
+          <div className="dl-menu-anchor" ref={genreAnchorRef}>
+            <button
+              type="button"
+              className={`icon-circle-btn ${genreMenuOpen ? 'active' : ''}`}
+              onClick={() => {
+                setShowDownloadsMenu(false);
+                setGenreMenuOpen((v) => !v);
+              }}
+              title={t.browseCollections}
+            >
+              <Filter size={15} />
+            </button>
+
+            {genreMenuOpen && (
+              <div className="genre-dropdown">
+                <div className="genre-dd-head">{t.browseCollections}</div>
+                <div className="genre-dd-presets">
+                  {COLLECTION_PRESETS.map((preset) => (
+                    <button
+                      key={preset.url}
+                      type="button"
+                      className={`genre-preset-pill ${browseUrl === preset.url && !homeMode && tab === 'browse' ? 'active' : ''}`}
+                      onClick={() => {
+                        setGenreMenuOpen(false);
+                        setTab('browse');
+                        setSearchQuery('');
+                        loadCatalog(preset.url);
+                      }}
+                    >
+                      {preset.label === 'Top Rated'
+                        ? t.topRated
+                        : preset.label === 'Coming Soon'
+                        ? t.comingSoon
+                        : t.topSeries}
+                    </button>
+                  ))}
+                </div>
+                <div className="genre-dd-langs">
+                  {LANG_FILTERS.map((lf) => (
+                    <button
+                      key={lf.code || 'all'}
+                      type="button"
+                      className={`genre-lang-pill ${selectedLang === lf.code ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedLang(lf.code);
+                        if (!homeMode && !browseUrl.startsWith('search:')) {
+                          loadCatalog(withLangParam(browseUrl, lf.code));
+                        }
+                      }}
+                    >
+                      {lf.code ? lf.code.toUpperCase() : 'All'}
+                    </button>
+                  ))}
+                </div>
+                <div className="genre-dd-list">
+                  {GENRE_LIST.map((g) => {
+                    const target = withLangParam(
+                      `https://www.vidy.st/browse/movie?genres=${g.slug}`,
+                      selectedLang
+                    );
+                    const isActive =
+                      tab === 'browse' && !homeMode && !isWebSearch && activeGenreSlug === g.slug;
+                    return (
+                      <button
+                        key={g.slug}
+                        type="button"
+                        className={`genre-dd-item ${isActive ? 'active' : ''}`}
+                        onClick={() => {
+                          setGenreMenuOpen(false);
+                          setTab('browse');
+                          setSearchQuery('');
+                          loadCatalog(target);
+                        }}
+                      >
+                        <span>{g.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="dl-menu-anchor" ref={dlAnchorRef}>
             <button
               className={`dl-top-btn ${activeCount > 0 ? 'busy' : ''} ${showDownloadsMenu ? 'active' : ''}`}
-              onClick={() => setShowDownloadsMenu((v) => !v)}
+              onClick={() => {
+                setGenreMenuOpen(false);
+                if (activeCount > 0 || showDownloadsMenu) {
+                  setShowDownloadsMenu((v) => !v);
+                } else {
+                  setTab('library');
+                  setSearchQuery('');
+                  refreshLibrary();
+                }
+              }}
               title={
                 activeCount > 0
                   ? `${downloadingItems.length} downloading, ${activeCount - downloadingItems.length} queued`
-                  : 'Download Manager'
+                  : t.downloads
               }
             >
-              {activeCount > 0 ? <Loader2 className="spin" size={15} /> : <Download size={15} />}
+              <span className="dl-btn-badge">
+                {activeCount > 0 ? <Loader2 className="spin" size={14} /> : <Download size={14} />}
+              </span>
               <span>
                 {activeCount > 0
                   ? topPercent > 0
                     ? `${activeCount} · ${topPercent}%`
                     : activeCount
-                  : 'Downloads'}
+                  : t.downloads}
               </span>
             </button>
 
             {showDownloadsMenu && (
               <div className="dl-popover">
                 <div className="dl-popover-head">
-                  <span>Downloads ({activeCount})</span>
+                  <span>{t.downloads} ({activeCount})</span>
                   <div className="dl-head-btns">
-                    <div className="dl-limit-wrap" title="Max simultaneous downloads">
-                      <span>Max</span>
-                      <div className="dl-seg">
-                        {[1, 2, 3].map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            className={`dl-seg-btn ${maxConcurrent === n ? 'active' : ''}`}
-                            onClick={() => setMaxConcurrent(n)}
-                          >
-                            {n}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                    {activeDownloadsList.some((p) => p.status === 'error' && downloadMoviesRef.current[p.id]) && (
+                      <button
+                        className="dl-clear-btn dl-retry-all-btn"
+                        onClick={() => {
+                          const failed = activeDownloadsList.filter(
+                            (p) => p.status === 'error' && downloadMoviesRef.current[p.id]
+                          );
+                          setProgressMap((prev) => {
+                            const next = { ...prev };
+                            for (const f of failed) delete next[f.id];
+                            return next;
+                          });
+                          for (const f of failed) {
+                            handleDownload(downloadMoviesRef.current[f.id], true);
+                          }
+                        }}
+                        title={t.retryAll}
+                      >
+                        {t.retryAll}
+                      </button>
+                    )}
                     {activeCount > 1 && (
                       <button
                         className="dl-clear-btn"
@@ -1376,7 +1821,7 @@ export default function App() {
                           }
                         }}
                       >
-                        Cancel All
+                        {t.cancelAll}
                       </button>
                     )}
                     {activeDownloadsList.some((p) => p.status !== 'downloading' && p.status !== 'queued') && (
@@ -1392,7 +1837,7 @@ export default function App() {
                           })
                         }
                       >
-                        Clear
+                        {t.clear}
                       </button>
                     )}
                     <button onClick={() => setShowDownloadsMenu(false)}>
@@ -1405,7 +1850,7 @@ export default function App() {
                     <div className="dl-empty-icon">
                       <Download size={18} />
                     </div>
-                    <span>No active downloads</span>
+                    <span>{t.noActiveDownloads}</span>
                     {downloads.length > 0 && (
                       <button
                         className="dl-empty-link"
@@ -1416,7 +1861,7 @@ export default function App() {
                         }}
                       >
                         <FolderOpen size={13} />
-                        <span>{downloads.length} saved offline ({formatBytes(totalOfflineBytes)})</span>
+                        <span>{downloads.length} {t.savedOfflineSuffix} ({formatBytes(totalOfflineBytes)})</span>
                       </button>
                     )}
                   </div>
@@ -1475,7 +1920,7 @@ export default function App() {
                           )}
                           {p.status === 'completed' && (
                             <div className="dl-done-row">
-                              <span className="dl-item-sub ok-text">Saved to Offline Library</span>
+                              <span className="dl-item-sub ok-text">Saved to Downloads</span>
                               <button
                                 className="dl-open-btn"
                                 onClick={() => invoke('reveal_in_folder', { path: p.detail }).catch(() => handleOpenFolder())}
@@ -1517,153 +1962,27 @@ export default function App() {
                   </div>
                 )}
                 <div className="dl-popover-foot">
-                  <button
-                    className="dl-foot-btn"
-                    onClick={handlePickLocation}
-                    title={downloadLocation || 'Change download folder'}
-                  >
-                    <FolderCog size={13} />
-                    <span>Save Path</span>
-                  </button>
-                  <button
-                    className="dl-foot-btn"
-                    disabled={checkingUpdate}
-                    onClick={async () => {
-                      setCheckingUpdate(true);
-                      setUpdateNote('');
-                      try {
-                        const u = await check();
-                        if (u) {
-                          setPendingUpdate(u);
-                          setShowDownloadsMenu(false);
-                        } else {
-                          setUpdateNote('Up to date');
-                          setTimeout(() => setUpdateNote(''), 2500);
-                        }
-                      } catch {
-                        setUpdateNote('Check failed');
-                        setTimeout(() => setUpdateNote(''), 2500);
-                      } finally {
-                        setCheckingUpdate(false);
-                      }
-                    }}
-                    title="Check for app updates"
-                  >
-                    <RefreshCw size={12} className={checkingUpdate ? 'spin' : ''} />
-                    <span>{updateNote || `v${appVersion}`}</span>
-                  </button>
                   <button className="dl-foot-btn" onClick={handleOpenFolder}>
                     <FolderOpen size={13} />
-                    <span>Open Folder</span>
+                    <span>{t.openFolder}</span>
+                  </button>
+                  <button
+                    className="dl-foot-btn"
+                    onClick={() => {
+                      setShowDownloadsMenu(false);
+                      setSettingsOpen(true);
+                    }}
+                    title={t.settings}
+                  >
+                    <Settings size={13} />
+                    <span>{t.settings}</span>
                   </button>
                 </div>
               </div>
             )}
           </div>
-          <div className="win-controls">
-            <button
-              className="win-btn"
-              onClick={() => getCurrentWindow().minimize().catch(() => {})}
-              title="Minimize"
-            >
-              <Minus size={14} />
-            </button>
-            <button
-              className="win-btn"
-              onClick={() => {
-                const win = getCurrentWindow();
-                win.toggleMaximize().then(() => win.isMaximized().then(setIsMaximized)).catch(() => {});
-              }}
-              title={isMaximized ? 'Restore' : 'Maximize'}
-            >
-              {isMaximized ? <Copy size={11} /> : <Square size={11} />}
-            </button>
-            <button
-              className="win-btn win-close"
-              onClick={() => getCurrentWindow().close().catch(() => {})}
-              title="Close"
-            >
-              <X size={15} />
-            </button>
-          </div>
         </div>
       </header>
-
-      {showSearchHero && (
-      <section className="search-hero">
-        <h2>What would you like to watch?</h2>
-        <div className="search-bar-lg">
-          <Search size={18} />
-          <input
-            ref={searchInputRef}
-            type="text"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              if (isWebSearch && !e.target.value.trim()) {
-                setIsWebSearch(false);
-              }
-            }}
-            onKeyDown={handleSearchKeyDown}
-            placeholder={
-              tab === 'library'
-                ? 'Filter offline library...'
-                : tab === 'history'
-                ? 'Filter watch history...'
-                : tab === 'watchlist'
-                ? 'Filter watchlist...'
-                : 'Search titles or paste 1tube.org/watch/... link'
-            }
-          />
-          {!searchQuery && <kbd className="search-kbd">/</kbd>}
-          {searchQuery && (
-            <button className="search-clear" onClick={() => setSearchQuery('')} title="Clear">
-              <X size={15} />
-            </button>
-          )}
-          <button className="btn-search-white" onClick={() => void submitSearch()}>
-            Search
-          </button>
-        </div>
-
-        {tab === 'browse' && (
-          <>
-            <div className="genre-chips">
-              {PRESET_SOURCES.map((src) => (
-                <button
-                  key={src.url}
-                  className={`chip ${browseUrl === src.url || browseUrl === withLangParam(src.url, selectedLang) ? 'active' : ''}`}
-                  onClick={() => {
-                    const nextUrl = src.label === 'Anime' ? src.url : withLangParam(src.url, selectedLang);
-                    if (src.label === 'Anime') setSelectedLang('ja');
-                    loadCatalog(nextUrl);
-                  }}
-                  disabled={loadingCatalog}
-                >
-                  {src.label}
-                </button>
-              ))}
-            </div>
-            <div className="lang-chips">
-              {LANG_FILTERS.map((lf) => (
-                <button
-                  key={lf.code || 'all'}
-                  className={`lang-chip ${selectedLang === lf.code ? 'active' : ''}`}
-                  onClick={() => {
-                    setSelectedLang(lf.code);
-                    const base = browseUrl.startsWith('search:') ? PRESET_SOURCES[0].url : browseUrl;
-                    loadCatalog(withLangParam(base, lf.code));
-                  }}
-                  disabled={loadingCatalog}
-                >
-                  {lf.label}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-      </section>
-      )}
 
       {pendingUpdate && (
         <div className="info-banner">
@@ -1739,7 +2058,7 @@ export default function App() {
         </div>
       )}
 
-      <main className={`content ${tab === 'browse' && homeMode ? 'content-home' : ''}`}>
+      <main className={`content ${tab === 'browse' && homeMode ? 'content-home' : 'content-paged'}`}>
         {tab === 'browse' ? (
           homeMode ? (
             loadingHome ? (
@@ -1747,8 +2066,8 @@ export default function App() {
                 <div className="hero-skeleton" />
                 <div className="home-rows-wrap">
                   <div className="section-head">
-                    <h3>Loading Trending...</h3>
-                    <span>Fetching featured titles</span>
+                    <h3>{t.loadingTrending}</h3>
+                    <span>{t.fetchingFeatured}</span>
                   </div>
                   <div className="hrow-scroll">
                     {Array.from({ length: 8 }).map((_, idx) => (
@@ -1763,6 +2082,8 @@ export default function App() {
                   items={homeFeatured}
                   watchlistIds={watchlistIds}
                   externalPaused={Boolean(detailMovie || settingsOpen || playerState)}
+                  autoPlay={uiPrefs.heroAutoPlay}
+                  uiLang={uiPrefs.uiLang}
                   onPlay={(m) =>
                     m.mediaType === 'tv' || m.url.includes('/tv/')
                       ? setDetailMovie(m)
@@ -1777,16 +2098,15 @@ export default function App() {
                       <div className="section-head home-row-head">
                         <h3 className="home-row-title">
                           <span className="heading-bar" />
-                          <span>Continue Watching</span>
+                          <span>{t.continueWatching}</span>
                         </h3>
                         <button
                           className="home-see-all"
                           onClick={() => {
                             setTab('history');
-                            setShowSearchHero(false);
                           }}
                         >
-                          <span>See All</span>
+                          <span>{t.seeAll}</span>
                           <ChevronRight size={14} />
                         </button>
                       </div>
@@ -1845,7 +2165,7 @@ export default function App() {
                       <div className="section-head home-row-head">
                         <h3 className="home-row-title">
                           <span className="heading-idx">★</span>
-                          <span>Because You Watched {recommended.seedTitle}</span>
+                          <span>{t.becauseYouWatched} {recommended.seedTitle}</span>
                         </h3>
                       </div>
                       <div className="hrow-scroll">
@@ -1869,7 +2189,7 @@ export default function App() {
                                   <Play size={22} fill="currentColor" />
                                 </div>
                               </div>
-                              {offlineItem && <span className="offline-tag">Offline</span>}
+                              {offlineItem && <span className="offline-tag">Saved</span>}
                               {movie.rating && (
                                 <span className="badge">
                                   <Star size={11} fill="currentColor" />
@@ -1923,7 +2243,6 @@ export default function App() {
                           <button
                             className="home-see-all"
                             onClick={() => {
-                              setShowSearchHero(false);
                               loadCatalog(row.moreUrl);
                             }}
                           >
@@ -1959,7 +2278,7 @@ export default function App() {
                                   )}
                                 </div>
                               </div>
-                              {offlineItem && <span className="offline-tag">Offline</span>}
+                              {offlineItem && <span className="offline-tag">Saved</span>}
                               {movie.rating && (
                                 <span className="badge">
                                   <Star size={11} fill="currentColor" />
@@ -2007,7 +2326,7 @@ export default function App() {
                                         prog?.status === 'downloading' ||
                                         Boolean(offlineItem)
                                       }
-                                      title={offlineItem ? 'Already saved offline' : 'Save Offline'}
+                                      title={offlineItem ? 'Already downloaded' : 'Download'}
                                     >
                                       {prog?.status === 'downloading' ? (
                                         <Loader2 className="spin" size={14} />
@@ -2043,8 +2362,24 @@ export default function App() {
             </>
           ) : (
             <>
-              <div className="section-head">
-                <h3>All Titles</h3>
+              <div className="browse-head-bar">
+                <div className="browse-head-left">
+                  <button
+                    type="button"
+                    className="browse-back-btn"
+                    onClick={() => {
+                      setSearchQuery('');
+                      loadHomeFeed();
+                    }}
+                    title={t.backHome}
+                  >
+                    <ArrowLeft size={15} />
+                  </button>
+                  <div className="browse-title-stack">
+                    <h3>{getBrowseTitle(browseUrl)}</h3>
+                    <span>{filteredMovies.length} {t.available}</span>
+                  </div>
+                </div>
                 <div className="section-head-right">
                   <select
                     className="sort-select"
@@ -2052,14 +2387,31 @@ export default function App() {
                     onChange={(e) => setSortBy(e.target.value as 'default' | 'rating' | 'year' | 'title')}
                     title="Sort titles"
                   >
-                    <option value="default">Sort: Default</option>
-                    <option value="rating">Top Rated</option>
-                    <option value="year">Newest</option>
-                    <option value="title">A–Z</option>
+                    <option value="default">{t.sortDefault}</option>
+                    <option value="rating">{t.sortRating}</option>
+                    <option value="year">{t.sortYear}</option>
+                    <option value="title">{t.sortTitle}</option>
                   </select>
-                  <span>{filteredMovies.length} available</span>
                 </div>
               </div>
+              {!isWebSearch && (
+                <div className="browse-lang-row">
+                  {LANG_FILTERS.map((lf) => (
+                    <button
+                      key={lf.code || 'all'}
+                      type="button"
+                      className={`lang-chip ${selectedLang === lf.code ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedLang(lf.code);
+                        loadCatalog(withLangParam(browseUrl, lf.code));
+                      }}
+                      disabled={loadingCatalog}
+                    >
+                      {lf.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="grid">
                 {filteredMovies.map((movie) => {
@@ -2089,7 +2441,7 @@ export default function App() {
                           {isBusy ? <Loader2 className="spin" size={22} /> : <Play size={22} fill="currentColor" />}
                         </div>
                       </div>
-                      {offlineItem && <span className="offline-tag">Offline</span>}
+                      {offlineItem && <span className="offline-tag">Saved</span>}
                       {movie.rating && (
                         <span className="badge">
                           <Star size={11} fill="currentColor" />
@@ -2120,7 +2472,7 @@ export default function App() {
                                 if (!offlineItem) handleDownload(movie);
                               }}
                               disabled={isBusy || prog?.status === 'downloading' || Boolean(offlineItem)}
-                              title={offlineItem ? 'Already saved offline' : 'Save Offline'}
+                              title={offlineItem ? 'Already downloaded' : 'Download'}
                             >
                             {prog?.status === 'downloading' ? (
                               <Loader2 className="spin" size={14} />
@@ -2198,17 +2550,17 @@ export default function App() {
         ) : tab === 'history' ? (
           <>
             <div className="section-head">
-              <h3>Watch History ({filteredHistory.length})</h3>
+              <h3>{t.watchHistory} ({filteredHistory.length})</h3>
               {watchHistory.length > 0 && (
                 <button className="chip" onClick={() => setWatchHistory([])}>
-                  Clear History
+                  {t.clearHistory}
                 </button>
               )}
             </div>
             {filteredHistory.length === 0 ? (
               <div className="empty-state">
                 <History size={42} />
-                <p>No watch history yet. Play any title to track your progress here.</p>
+                <p>{t.watchHistoryEmpty}</p>
               </div>
             ) : (
               <div className="grid">
@@ -2269,13 +2621,13 @@ export default function App() {
         ) : tab === 'watchlist' ? (
           <>
             <div className="section-head">
-              <h3>Watchlist ({filteredWatchlist.length})</h3>
-              <span>Saved for later</span>
+              <h3>{t.watchlist} ({filteredWatchlist.length})</h3>
+              <span>{t.savedForLater}</span>
             </div>
             {filteredWatchlist.length === 0 ? (
               <div className="empty-state">
                 <Bookmark size={42} />
-                <p>Your watchlist is empty. Click the bookmark icon on any title to save it here.</p>
+                <p>{t.watchlistEmpty}</p>
               </div>
             ) : (
               <div className="grid">
@@ -2299,7 +2651,7 @@ export default function App() {
                           {isBusy ? <Loader2 className="spin" size={22} /> : <Play size={22} fill="currentColor" />}
                         </div>
                       </div>
-                      {offlineItem && <span className="offline-tag">Offline</span>}
+                      {offlineItem && <span className="offline-tag">Saved</span>}
                       {movie.rating && (
                         <span className="badge">
                           <Star size={11} fill="currentColor" />
@@ -2330,7 +2682,7 @@ export default function App() {
                                 if (!offlineItem) handleDownload(movie);
                               }}
                               disabled={isBusy || Boolean(offlineItem)}
-                              title={offlineItem ? 'Already saved offline' : 'Save Offline'}
+                              title={offlineItem ? 'Already downloaded' : 'Download'}
                             >
                               {offlineItem ? <CheckCircle2 size={14} className="ok-icon" /> : <Download size={14} />}
                             </button>
@@ -2343,104 +2695,309 @@ export default function App() {
               </div>
             )}
           </>
-        ) : downloads.length === 0 ? (
-          <>
-            <div className="section-head">
-              <div>
-                <h3>Saved Offline (0)</h3>
-                {downloadLocation && <span className="loc-path" title={downloadLocation}>{downloadLocation}</span>}
-              </div>
-              <div className="lib-actions">
-                <button className="chip" onClick={handlePickLocation}>
-                  <FolderCog size={14} />
-                  <span>Browse Location</span>
-                </button>
-                <button className="chip" onClick={handleOpenFolder}>
-                  Open Folder
-                </button>
-              </div>
-            </div>
-            <div className="empty-state">
-              <FolderHeart size={42} />
-              <p>Your offline library is empty. Click the download icon on any title to save it for offline viewing.</p>
-            </div>
-          </>
         ) : (
           <>
             <div className="section-head">
               <div>
                 <h3>
-                  Saved Offline ({downloads.length} · {formatBytes(totalOfflineBytes)})
+                  {t.downloads} ({downloads.length}{downloads.length > 0 ? ` · ${formatBytes(totalOfflineBytes)}` : ''})
                 </h3>
                 {downloadLocation && <span className="loc-path" title={downloadLocation}>{downloadLocation}</span>}
               </div>
               <div className="lib-actions">
+                <button className="chip" onClick={() => refreshLibrary()} title={t.refresh}>
+                  <RotateCw size={13} />
+                  <span>{t.refresh}</span>
+                </button>
                 <button className="chip" onClick={handlePickLocation}>
                   <FolderCog size={14} />
-                  <span>Browse Location</span>
+                  <span>{t.changeFolder}</span>
                 </button>
                 <button className="chip" onClick={handleOpenFolder}>
-                  Open Folder
+                  {t.openFolder}
                 </button>
               </div>
             </div>
-            <div className="grid">
-              {offlineGroups.map((group) => {
-                const isSingle = group.items.length === 1;
-                const firstItem = group.items[0];
-                return (
-                  <div
-                    key={group.name}
-                    className="card"
-                    onClick={() =>
-                      isSingle
-                        ? handlePlayOffline(firstItem)
-                        : setOfflineGroupModal(group.name)
-                    }
-                  >
-                    {group.poster ? (
-                      <img src={group.poster} alt={group.name} />
-                    ) : (
-                      <div className="poster-placeholder">
-                        <img src="/logo.png" alt="Film Download" className="placeholder-logo" />
-                      </div>
+
+            {activeDownloadsList.length > 0 && (
+              <section className="dl-active-section">
+                <div className="dl-active-head">
+                  <h4>{t.activeDownloads} ({activeDownloadsList.length})</h4>
+                  <div className="dl-head-btns">
+                    {activeDownloadsList.some((p) => p.status === 'error' && downloadMoviesRef.current[p.id]) && (
+                      <button
+                        className="dl-clear-btn dl-retry-all-btn"
+                        onClick={() => {
+                          const failed = activeDownloadsList.filter(
+                            (p) => p.status === 'error' && downloadMoviesRef.current[p.id]
+                          );
+                          setProgressMap((prev) => {
+                            const next = { ...prev };
+                            for (const f of failed) delete next[f.id];
+                            return next;
+                          });
+                          for (const f of failed) {
+                            handleDownload(downloadMoviesRef.current[f.id], true);
+                          }
+                        }}
+                      >
+                        {t.retryAll}
+                      </button>
                     )}
-                    <div className="card-grad" />
-                    <div className="poster-hover">
-                      <div className="play-circle">
-                        {isSingle ? <Play size={22} fill="currentColor" /> : <Layers size={22} />}
-                      </div>
-                    </div>
-                    {!isSingle && (
-                      <span className="offline-tag">{group.items.length} Episodes</span>
+                    {activeCount > 1 && (
+                      <button
+                        className="dl-clear-btn"
+                        onClick={async () => {
+                          setDownloadQueue([]);
+                          for (const item of activeDownloadsList) {
+                            if (item.status === 'downloading' || item.status === 'queued') {
+                              await handleCancelDownload(item.id);
+                            }
+                          }
+                        }}
+                      >
+                        {t.cancelAll}
+                      </button>
                     )}
-                    <span className="badge size-badge">{formatBytes(group.totalBytes)}</span>
-                    <div className="card-overlay-bottom">
-                      <div className="card-overlay-row">
-                        <div className="card-overlay-text">
-                          <h4 title={group.name}>{group.name}</h4>
-                          <span className="meta">
-                            {isSingle ? 'Offline MP4' : `${group.items.length} episodes`}
-                          </span>
+                    {activeDownloadsList.some((p) => p.status !== 'downloading' && p.status !== 'queued') && (
+                      <button
+                        className="dl-clear-btn"
+                        onClick={() =>
+                          setProgressMap((prev) => {
+                            const next: Record<string, DownloadProgress> = {};
+                            for (const [k, v] of Object.entries(prev)) {
+                              if (v.status === 'downloading' || v.status === 'queued') next[k] = v;
+                            }
+                            return next;
+                          })
+                        }
+                      >
+                        {t.clear}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="dl-active-list">
+                  {activeDownloadsList.map((p) => {
+                    const info = downloadTitles[p.id];
+                    const pct = p.percent ? Math.round(p.percent) : 0;
+                    const sizeLabel = formatSizeStr(p.size_str);
+                    return (
+                      <div key={`tab-${p.id}`} className="dl-active-card">
+                        <div className="dl-item-top">
+                          <span className="dl-item-title">{info?.title || p.title || p.id}</span>
+                          {p.status === 'downloading' || p.status === 'queued' ? (
+                            <button
+                              className="prog-cancel"
+                              onClick={() => handleCancelDownload(p.id)}
+                              title="Cancel"
+                            >
+                              <X size={14} />
+                            </button>
+                          ) : p.status === 'completed' ? (
+                            <CheckCircle2 size={15} className="ok-icon" />
+                          ) : (
+                            <AlertCircle size={15} className="err-icon" />
+                          )}
                         </div>
-                        {isSingle && (
-                          <button
-                            className="mini-del"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteOffline(firstItem);
-                            }}
-                            title="Delete file"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                        {p.status === 'queued' && (
+                          <div className="dl-item-sub">{t.queuedWaiting}</div>
+                        )}
+                        {p.status === 'downloading' && (
+                          <>
+                            <div className="prog-bar-bg">
+                              <div
+                                className="prog-bar-fill"
+                                style={{
+                                  width: `${pct > 0 ? Math.max(4, pct) : p.time_str ? 55 : 8}%`,
+                                }}
+                              />
+                            </div>
+                            <div className="dl-item-sub">
+                              {[
+                                pct > 0 ? `${pct}%` : null,
+                                dlStats[p.id]?.speedBps
+                                  ? `${(dlStats[p.id].speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+                                  : null,
+                                dlStats[p.id]?.etaSec ? formatEta(dlStats[p.id].etaSec) : null,
+                                sizeLabel || null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || t.starting}
+                            </div>
+                          </>
+                        )}
+                        {p.status === 'completed' && (
+                          <div className="dl-done-row">
+                            <span className="dl-item-sub ok-text">{t.savedToLibrary}</span>
+                            <button
+                              className="dl-open-btn"
+                              onClick={() => invoke('reveal_in_folder', { path: p.detail }).catch(() => handleOpenFolder())}
+                            >
+                              <FolderOpen size={12} />
+                              <span>{t.showInExplorer}</span>
+                            </button>
+                          </div>
+                        )}
+                        {p.status === 'error' && (
+                          <div className="dl-done-row">
+                            <div className="dl-item-sub err-text" title={p.detail}>
+                              {p.detail || 'Download failed'}
+                            </div>
+                            {downloadMoviesRef.current[p.id] && (
+                              <button
+                                className="dl-open-btn"
+                                onClick={() => {
+                                  const m = downloadMoviesRef.current[p.id];
+                                  setProgressMap((prev) => {
+                                    const next = { ...prev };
+                                    delete next[p.id];
+                                    return next;
+                                  });
+                                  handleDownload(m, true);
+                                }}
+                              >
+                                <RotateCw size={12} />
+                                <span>{t.retry}</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
-                    </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {downloads.length === 0 ? (
+              <div className="empty-state">
+                <FolderHeart size={42} />
+                <p>{t.emptyDownloads}</p>
+              </div>
+            ) : (
+              <>
+                <div className="offline-toolbar">
+                  <div className="offline-filter-pills">
+                    {(['all', 'movies', 'series'] as const).map((flt) => (
+                      <button
+                        key={flt}
+                        type="button"
+                        className={`genre-preset-pill ${offlineFilter === flt ? 'active' : ''}`}
+                        onClick={() => setOfflineFilter(flt)}
+                      >
+                        {flt === 'all' ? t.all : flt === 'movies' ? t.movies : t.series}
+                      </button>
+                    ))}
                   </div>
-                );
-              })}
-            </div>
+                  <select
+                    className="sort-select"
+                    value={offlineSort}
+                    onChange={(e) => setOfflineSort(e.target.value as 'default' | 'largest' | 'smallest' | 'title')}
+                    title="Sort downloads"
+                  >
+                    <option value="default">{t.sortDefault}</option>
+                    <option value="largest">{t.sortLargest}</option>
+                    <option value="smallest">{t.sortSmallest}</option>
+                    <option value="title">{t.sortTitle}</option>
+                  </select>
+                </div>
+
+                <div className="grid">
+                  {filteredOfflineGroups.map((group) => {
+                    const isSingle = group.items.length === 1;
+                    const firstItem = group.items[0];
+                    const delKey = isSingle ? firstItem.path : `grp:${group.name}`;
+                    const isConfirming = confirmDeleteKey === delKey;
+                    const hist = isSingle ? historyMap.get(firstItem.id) : undefined;
+                    const localPos = isSingle
+                      ? Number(localStorage.getItem(`pos:${firstItem.id || firstItem.filename}`) || 0)
+                      : 0;
+                    const watchedPct =
+                      hist && hist.durationSec && hist.durationSec > 0
+                        ? Math.min(100, Math.round(((localPos || hist.progressSec || 0) / hist.durationSec) * 100))
+                        : 0;
+                    return (
+                      <div
+                        key={group.name}
+                        className="card"
+                        onClick={() =>
+                          isSingle
+                            ? handlePlayOffline(firstItem)
+                            : setOfflineGroupModal(group.name)
+                        }
+                      >
+                        {group.poster ? (
+                          <img src={group.poster} alt={group.name} />
+                        ) : (
+                          <div className="poster-placeholder">
+                            <img src="/logo.png" alt="Film Download" className="placeholder-logo" />
+                          </div>
+                        )}
+                        <div className="card-grad" />
+                        <div className="poster-hover">
+                          <div className="play-circle">
+                            {isSingle ? <Play size={22} fill="currentColor" /> : <Layers size={22} />}
+                          </div>
+                        </div>
+                        {!isSingle && (
+                          <span className="offline-tag">{group.items.length} {t.episodes}</span>
+                        )}
+                        <span className="badge size-badge">{formatBytes(group.totalBytes)}</span>
+                        <div className="card-overlay-bottom">
+                          <div className="card-overlay-row">
+                            <div className="card-overlay-text">
+                              <h4 title={group.name}>{group.name}</h4>
+                              <span className="meta">
+                                {isSingle
+                                  ? watchedPct > 0
+                                    ? `${watchedPct}% ${t.watchedPct}`
+                                    : 'Downloaded MP4'
+                                  : `${group.items.length} ${t.episodes}`}
+                              </span>
+                            </div>
+                            {isSingle && (
+                              <div className="card-mini-actions">
+                                <button
+                                  className="mini-reveal"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    invoke('reveal_in_folder', { path: firstItem.path }).catch(() => handleOpenFolder());
+                                  }}
+                                  title={t.showInExplorer}
+                                >
+                                  <FolderOpen size={13} />
+                                </button>
+                                <button
+                                  className={`mini-del ${isConfirming ? 'confirming' : ''}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!isConfirming) {
+                                      setConfirmDeleteKey(delKey);
+                                      return;
+                                    }
+                                    setConfirmDeleteKey(null);
+                                    handleDeleteOffline(firstItem);
+                                  }}
+                                  title={isConfirming ? t.confirmBtn : t.deleteFile}
+                                >
+                                  {isConfirming ? <CheckCircle2 size={13} /> : <Trash2 size={13} />}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          {watchedPct > 0 && (
+                            <div className="prog-bar-bg">
+                              <div className="prog-bar-fill" style={{ width: `${Math.max(4, watchedPct)}%` }} />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </>
         )}
       </main>
@@ -2549,7 +3106,7 @@ export default function App() {
                           className="mini-dl"
                           disabled={isBusy || isSaved}
                           onClick={() => handleDownload(epCard, true)}
-                          title={isSaved ? 'Already saved offline' : 'Save Offline'}
+                          title={isSaved ? 'Already downloaded' : 'Download'}
                         >
                           {isSaved ? <CheckCircle2 size={14} className="ok-icon" /> : <Download size={14} />}
                         </button>
@@ -2568,15 +3125,27 @@ export default function App() {
           <div className="series-box">
             <div className="player-header">
               <h2>
-                {activeOfflineGroup.name} · {activeOfflineGroup.items.length} Episodes (Offline)
+                {activeOfflineGroup.name} · {activeOfflineGroup.items.length} Episodes (Downloaded)
               </h2>
               <div className="series-head-actions">
                 <button
-                  className="chip danger-chip"
-                  onClick={() => handleDeleteOfflineGroup(activeOfflineGroup)}
+                  className={`chip danger-chip ${confirmDeleteKey === `grp:${activeOfflineGroup.name}` ? 'confirming' : ''}`}
+                  onClick={() => {
+                    const key = `grp:${activeOfflineGroup.name}`;
+                    if (confirmDeleteKey !== key) {
+                      setConfirmDeleteKey(key);
+                      return;
+                    }
+                    setConfirmDeleteKey(null);
+                    handleDeleteOfflineGroup(activeOfflineGroup);
+                  }}
                 >
                   <Trash2 size={14} />
-                  <span>Delete Folder</span>
+                  <span>
+                    {confirmDeleteKey === `grp:${activeOfflineGroup.name}`
+                      ? t.confirmBtn
+                      : t.deleteFolder}
+                  </span>
                 </button>
                 <button className="btn-close" onClick={() => setOfflineGroupModal(null)}>
                   <X size={20} />
@@ -2640,14 +3209,27 @@ export default function App() {
           currentPath={downloadLocation}
           offlineCount={downloads.length}
           offlineBytes={totalOfflineBytes}
+          historyCount={watchHistory.length}
+          watchlistCount={watchlist.length}
           apiStatus={apiStatus}
           maxConcurrent={maxConcurrent}
           playbackRate={playbackRate}
           appVersion={appVersion}
           checkingUpdate={checkingUpdate}
           updateNote={updateNote}
+          uiPrefs={uiPrefs}
+          discordPrefs={discordPrefs}
+          langOptions={LANG_FILTERS}
+          onChangeUiPrefs={updateUiPrefs}
+          onChangeDiscordPrefs={(patch) =>
+            setDiscordPrefs((prev) => ({ ...prev, ...patch }))
+          }
           onChangeMaxConcurrent={setMaxConcurrent}
           onChangePlaybackRate={setPlaybackRate}
+          onClearHistory={() => setWatchHistory([])}
+          onClearWatchlist={() => setWatchlist([])}
+          onExportBackup={handleExportBackup}
+          onImportBackup={handleImportBackup}
           onCheckUpdate={async () => {
             setCheckingUpdate(true);
             setUpdateNote('');
@@ -2721,6 +3303,208 @@ export default function App() {
           onError={(msg) => setPlayerError(msg)}
         />
       )}
+      {!playerState && (
+        <nav className={`floating-dock ${uiPrefs.dockLabels ? 'with-labels' : ''}`} aria-label="Primary Navigation">
+          <button
+            type="button"
+            className={`dock-item ${tab === 'browse' && homeMode ? 'active' : ''}`}
+            onClick={() => {
+              setTab('browse');
+              setSearchQuery('');
+              loadHomeFeed();
+            }}
+            data-tooltip={t.home}
+            aria-label={t.home}
+          >
+            <Home size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.home}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${isMoviesActive ? 'active' : ''}`}
+            onClick={() => {
+              setTab('browse');
+              setSearchQuery('');
+              loadCatalog(withLangParam(MOVIES_URL, selectedLang));
+            }}
+            data-tooltip={t.movies}
+            aria-label={t.movies}
+          >
+            <Film size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.movies}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${isSeriesActive ? 'active' : ''}`}
+            onClick={() => {
+              setTab('browse');
+              setSearchQuery('');
+              loadCatalog(withLangParam(SERIES_URL, selectedLang));
+            }}
+            data-tooltip={t.series}
+            aria-label={t.series}
+          >
+            <Tv size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.series}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item dock-accent-gold ${isDocsActive ? 'active' : ''}`}
+            onClick={() => {
+              setTab('browse');
+              setSearchQuery('');
+              loadCatalog(withLangParam(DOCS_URL, selectedLang));
+            }}
+            data-tooltip={t.documentary}
+            aria-label={t.documentary}
+          >
+            <Clapperboard size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.docs}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${isAnimeActive ? 'active' : ''}`}
+            onClick={() => {
+              setTab('browse');
+              setSearchQuery('');
+              setSelectedLang('ja');
+              loadCatalog(ANIME_URL);
+            }}
+            data-tooltip={t.anime}
+            aria-label={t.anime}
+          >
+            <Flower2 size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.anime}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${tab === 'history' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('history');
+              setSearchQuery('');
+            }}
+            data-tooltip={t.history}
+            aria-label={t.history}
+          >
+            <History size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.history}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${tab === 'watchlist' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('watchlist');
+              setSearchQuery('');
+            }}
+            data-tooltip={t.watchlist}
+            aria-label={t.watchlist}
+          >
+            <Bookmark size={19} />
+            {watchlist.length > 0 && <span className="dock-badge">{watchlist.length > 99 ? '99' : watchlist.length}</span>}
+            {uiPrefs.dockLabels && <span className="dock-label">{t.saved}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${tab === 'library' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('library');
+              setSearchQuery('');
+              refreshLibrary();
+            }}
+            data-tooltip={t.offlineLibrary}
+            aria-label={t.offlineLibrary}
+          >
+            {activeCount > 0 ? <Loader2 className="spin" size={19} /> : <FolderDown size={19} />}
+            {(activeCount > 0 || downloads.length > 0) && (
+              <span className="dock-badge">
+                {activeCount > 0 ? activeCount : downloads.length > 99 ? '99' : downloads.length}
+              </span>
+            )}
+            {uiPrefs.dockLabels && <span className="dock-label">{t.offline}</span>}
+          </button>
+          <button
+            type="button"
+            className={`dock-item ${settingsOpen ? 'active' : ''}`}
+            onClick={() => setSettingsOpen(true)}
+            data-tooltip={t.settings}
+            aria-label={t.settings}
+          >
+            <Settings size={19} />
+            {uiPrefs.dockLabels && <span className="dock-label">{t.settings}</span>}
+          </button>
+        </nav>
+      )}
+      {shortcutsOpen && (
+        <div className="dialog-backdrop" onClick={() => setShortcutsOpen(false)}>
+          <div className="shortcuts-card" onClick={(e) => e.stopPropagation()}>
+            <div className="settings-head">
+              <div className="settings-title-wrap">
+                <Keyboard size={18} className="accent-icon" />
+                <h2>{t.keyboardShortcuts}</h2>
+              </div>
+              <button
+                type="button"
+                className="dialog-close-btn"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label="Close shortcuts"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="shortcuts-grid">
+              {shortcuts.map((sc) => (
+                <div key={sc.label} className="shortcut-row">
+                  <span>{sc.label}</span>
+                  <div className="shortcut-keys">
+                    {sc.keys.map((k) => (
+                      <kbd key={k} className="kbd-chip">
+                        {k}
+                      </kbd>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast-card ${toast.kind}`}>
+              <div className="toast-icon">
+                {toast.kind === 'ok' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+              </div>
+              <div className="toast-body">
+                <strong>{toast.title}</strong>
+                <span>{toast.detail}</span>
+              </div>
+              {toast.kind === 'ok' && toast.path && (
+                <button
+                  type="button"
+                  className="toast-action-btn"
+                  onClick={() => {
+                    invoke('reveal_in_folder', { path: toast.path }).catch(() => handleOpenFolder());
+                    setToasts((prev) => prev.filter((x) => x.id !== toast.id));
+                  }}
+                >
+                  {t.openFolder}
+                </button>
+              )}
+              <button
+                type="button"
+                className="toast-close-btn"
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== toast.id))}
+                aria-label="Dismiss notification"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {showScrollTop && !playerState && (
         <button
           className="scroll-top-btn"

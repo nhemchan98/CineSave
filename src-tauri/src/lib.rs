@@ -1,4 +1,6 @@
-// movy-desktop/src-tauri/src/lib.rs
+// film-download/src-tauri/src/lib.rs
+mod discord;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -733,6 +735,31 @@ fn delete_download(app: AppHandle, filename: String, path: Option<String>) -> Re
     Ok(())
 }
 
+#[tauri::command]
+async fn set_discord_rpc(
+    app: AppHandle,
+    client_id: String,
+    details: String,
+    status_text: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<discord::DiscordState>();
+        discord::set_activity(&state, &client_id, &details, &status_text)?;
+        Ok::<String, String>("Connected to Discord".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_discord_rpc(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<discord::DiscordState>();
+        discord::clear_activity(&state);
+    })
+    .await;
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let proxy_port = TcpListener::bind("127.0.0.1:0")
@@ -747,6 +774,7 @@ pub fn run() {
         .manage(ProxyState(Mutex::new(None)))
         .manage(ProxyPortState(proxy_port))
         .manage(ActiveDownloads(Mutex::new(HashMap::new())))
+        .manage(discord::DiscordState::new())
         .setup(move |app| {
             if let Ok(scraper_dir) = resolve_scraper_dir(app.handle()) {
                 let node_bin = resolve_bin(app.handle(), "node.exe");
@@ -768,6 +796,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
+                let d_state = window.state::<discord::DiscordState>();
+                discord::clear_activity(&d_state);
                 let state = window.state::<ProxyState>();
                 if let Ok(mut guard) = state.0.lock() {
                     if let Some(mut child) = guard.take() {
@@ -805,7 +835,9 @@ pub fn run() {
             open_downloads_folder,
             reveal_in_folder,
             list_downloads,
-            delete_download
+            delete_download,
+            set_discord_rpc,
+            clear_discord_rpc
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

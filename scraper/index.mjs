@@ -1,4 +1,4 @@
-// movy-desktop/scraper/index.mjs
+// film-download/scraper/index.mjs
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -160,6 +160,30 @@ function imageUrl(filePath, size = 'w342', quality = 65) {
   return `${IMAGE_PROXY}${size}${filePath}&output=webp&q=${quality}`;
 }
 
+async function fetchTitleLogo(type, id) {
+  try {
+    const r = await fetch(
+      `${TMDB_API_BASE}/${type}/${id}/images?include_image_language=en,null`,
+      { headers: { 'User-Agent': DEFAULT_UA }, signal: AbortSignal.timeout(3000) }
+    );
+    if (!r.ok) return '';
+    const data = await r.json();
+    const logos = Array.isArray(data?.logos) ? data.logos : [];
+    if (logos.length === 0) return '';
+    const pick = (arr) =>
+      arr
+        .filter((l) => l && typeof l.file_path === 'string' && !l.file_path.endsWith('.svg'))
+        .sort((a, b) => (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0))[0];
+    const best =
+      pick(logos.filter((l) => l.iso_639_1 === 'en')) ||
+      pick(logos.filter((l) => !l.iso_639_1)) ||
+      pick(logos);
+    return best ? imageUrl(best.file_path, 'w500', 85) : '';
+  } catch {
+    return '';
+  }
+}
+
 function mapTmdbCard(item, forcedType) {
   const type = forcedType || item.media_type;
   const title = item.title || item.name || 'Untitled';
@@ -207,14 +231,22 @@ async function cmdHome() {
       .map((item) => mapTmdbCard(item, forcedType));
 
   const trending = toCards(trendingData);
-  const featured = trending
+  const baseFeatured = trending
     .filter((m) => m.backdrop && m.overview)
     .slice(0, 6);
+  const chosenFeatured = baseFeatured.length > 0 ? baseFeatured : trending.slice(0, 6);
+  const featured = await Promise.all(
+    chosenFeatured.map(async (item) => {
+      const numericId = item.id.split('-')[1];
+      const logo = numericId ? await fetchTitleLogo(item.mediaType, numericId) : '';
+      return logo ? { ...item, logo } : item;
+    })
+  );
 
   console.log(
     JSON.stringify({
       ok: true,
-      featured: featured.length > 0 ? featured : trending.slice(0, 6),
+      featured,
       rows: [
         {
           id: 'trending',
@@ -376,6 +408,7 @@ async function cmdBrowse(targetUrl) {
   let mediaType = 'movie';
   let genreSlug = '';
   let langCode = '';
+  let listName = '';
   let page = 1;
   try {
     const parsed = new URL(targetUrl);
@@ -383,36 +416,63 @@ async function cmdBrowse(targetUrl) {
     if (m) mediaType = m[1].toLowerCase();
     genreSlug = (parsed.searchParams.get('genres') || parsed.searchParams.get('genre') || '').toLowerCase();
     langCode = (parsed.searchParams.get('lang') || '').toLowerCase().replace(/[^a-z-]/g, '');
+    listName = (parsed.searchParams.get('list') || '').toLowerCase();
     const p = Number(parsed.searchParams.get('page') || '1');
     if (Number.isFinite(p) && p >= 1) page = Math.floor(p);
   } catch {
     throw new Error(`Invalid browse URL: ${targetUrl}`);
   }
 
-  const today = new Date().toISOString().slice(0, 10);
-  const genreMap = mediaType === 'tv' ? TV_GENRE_IDS : MOVIE_GENRE_IDS;
-  const genreId = /^\d+$/.test(genreSlug) ? genreSlug : genreMap[genreSlug];
-  const minVotes =
-    langCode === 'km'
-      ? 2
-      : langCode === 'th' || langCode === 'zh'
-      ? 5
-      : genreSlug === 'documentary' || genreId === 99 || genreId === '99'
-      ? 10
-      : mediaType === 'tv'
-      ? 20
-      : 30;
-  const params = new URLSearchParams({
-    language: 'en',
-    sort_by: 'popularity.desc',
-    'vote_count.gte': String(minVotes),
-    [mediaType === 'tv' ? 'first_air_date.lte' : 'release_date.lte']: today,
-    page: String(page),
-  });
-  if (genreId) params.set('with_genres', String(genreId));
-  if (langCode) params.set('with_original_language', langCode);
+  let apiUrl = '';
+  if (listName === 'upcoming' && !genreSlug && !langCode) {
+    apiUrl =
+      mediaType === 'tv'
+        ? `${TMDB_API_BASE}/tv/on_the_air?language=en&page=${page}`
+        : `${TMDB_API_BASE}/movie/upcoming?language=en&page=${page}`;
+  } else if (listName === 'top_rated' && !genreSlug && !langCode) {
+    apiUrl = `${TMDB_API_BASE}/${mediaType}/top_rated?language=en&page=${page}`;
+  } else if (listName === 'now_playing' && !genreSlug && !langCode) {
+    apiUrl =
+      mediaType === 'tv'
+        ? `${TMDB_API_BASE}/tv/airing_today?language=en&page=${page}`
+        : `${TMDB_API_BASE}/movie/now_playing?language=en&page=${page}`;
+  } else {
+    const today = new Date().toISOString().slice(0, 10);
+    const genreMap = mediaType === 'tv' ? TV_GENRE_IDS : MOVIE_GENRE_IDS;
+    const genreId = /^\d+$/.test(genreSlug) ? genreSlug : genreMap[genreSlug];
+    const minVotes =
+      listName === 'top_rated'
+        ? langCode === 'km'
+          ? 5
+          : mediaType === 'tv'
+          ? 120
+          : 250
+        : langCode === 'km'
+        ? 2
+        : langCode === 'th' || langCode === 'zh'
+        ? 5
+        : genreSlug === 'documentary' || genreId === 99 || genreId === '99'
+        ? 10
+        : mediaType === 'tv'
+        ? 20
+        : 30;
+    const params = new URLSearchParams({
+      language: 'en',
+      sort_by: listName === 'top_rated' ? 'vote_average.desc' : 'popularity.desc',
+      'vote_count.gte': String(minVotes),
+      page: String(page),
+    });
+    if (listName !== 'upcoming') {
+      params.set(mediaType === 'tv' ? 'first_air_date.lte' : 'release_date.lte', today);
+    } else {
+      params.set(mediaType === 'tv' ? 'first_air_date.gte' : 'release_date.gte', today);
+    }
+    if (genreId) params.set('with_genres', String(genreId));
+    if (langCode) params.set('with_original_language', langCode);
 
-  const apiUrl = `${TMDB_API_BASE}/discover/${mediaType}?${params.toString()}`;
+    apiUrl = `${TMDB_API_BASE}/discover/${mediaType}?${params.toString()}`;
+  }
+
   const data = await fetchJson(apiUrl);
   const movies = (data.results || [])
     .filter((item) => item.poster_path && item.id)

@@ -406,7 +406,7 @@ export function DetailModal({
                             className="mini-dl"
                             disabled={epSaved || epBusy}
                             onClick={() => onDownload(epCard, true)}
-                            title={epSaved ? 'Already saved offline' : 'Download episode'}
+                            title={epSaved ? 'Already downloaded' : 'Download episode'}
                           >
                             {epBusy ? (
                               <Loader2 className="spin" size={14} />
